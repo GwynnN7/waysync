@@ -1,5 +1,8 @@
+#[cfg(target_os = "linux")]
+mod input;
+
 use std::collections::{HashMap, HashSet};
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal};
 
 use crate::profile::{Device, Profile};
 use anyhow::Result;
@@ -8,6 +11,14 @@ use dialoguer::{Confirm, Input};
 
 use crate::manifest::{Component, Manifest};
 use crate::state::State;
+
+fn read_key(term: &Term) -> io::Result<Key> {
+    #[cfg(target_os = "linux")]
+    if std::io::stdin().is_terminal() {
+        return input::read_key();
+    }
+    term.read_key()
+}
 
 #[derive(Clone, Copy)]
 pub enum MainMenuAction {
@@ -65,7 +76,7 @@ pub fn wait_for_enter() -> Result<()> {
     let term = Term::stdout();
     println!("\n  {}", style("Enter to return").dim());
     loop {
-        match term.read_key()? {
+        match read_key(&term)? {
             Key::Enter | Key::Escape | Key::Char(' ') | Key::Char('q') => break,
             _ => {}
         }
@@ -314,7 +325,7 @@ fn main_menu_loop(
             style("Esc").cyan(),
             style(if home { "Quit" } else { "Back" }).dim(),
         );
-        match term.read_key()? {
+        match read_key(term)? {
             Key::ArrowUp | Key::Char('k') => {
                 nav.cursor = if nav.cursor == 0 {
                     entries.len() - 1
@@ -620,7 +631,7 @@ fn components_menu_loop(
                 .dim()
         );
 
-        match term.read_key()? {
+        match read_key(term)? {
             Key::ArrowUp | Key::Char('k') => {
                 cursor = if cursor == 0 {
                     total_rows - 1
@@ -818,7 +829,7 @@ fn category_components_loop(
             style("↑/↓: Navigate  •  Space: Toggle  •  a: Toggle Matches  •  /: Filter  •  Enter/Esc: Back").dim()
         );
 
-        match term.read_key()? {
+        match read_key(term)? {
             Key::ArrowUp | Key::Char('k') => {
                 cursor = if cursor == 0 {
                     total_rows.saturating_sub(1)
@@ -944,7 +955,7 @@ fn environment_menu_loop(
             style("↑/↓: Navigate  •  Enter: Select  •  Esc: Cancel").dim()
         );
 
-        match term.read_key()? {
+        match read_key(term)? {
             Key::ArrowUp | Key::Char('k') => {
                 cursor = if cursor == 0 {
                     total_rows - 1
@@ -1105,7 +1116,7 @@ pub fn show_status_menu(manifest: &Manifest, state: &State) -> Result<()> {
                 style(position).dim()
             );
 
-            match term.read_key()? {
+            match read_key(&term)? {
                 Key::ArrowUp | Key::Char('k') => offset = offset.saturating_sub(1),
                 Key::ArrowDown | Key::Char('j') => offset = (offset + 1).min(max_offset),
                 Key::Enter | Key::Escape | Key::ArrowLeft | Key::Char('h') | Key::Char('q') => {

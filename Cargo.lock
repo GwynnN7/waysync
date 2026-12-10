@@ -619,6 +619,7 @@ dependencies = [
  "dialoguer",
  "dirs",
  "hex",
+ "rustix",
  "serde",
  "sha2",
  "similar",
