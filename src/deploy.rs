@@ -1,17 +1,18 @@
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use console::style;
-use dialoguer::Select;
 
 use crate::config::AppConfig;
 use crate::manifest::{Component, FileEntry, Manifest};
 use crate::profile::Profile;
 use crate::state::State;
 use crate::utils::{
-    collect_directory_files, copy_file, destination_path, hash_contents, print_text_diff,
-    read_file_contents, remove_path, resolve_file_source, FileSource,
+    collect_directory_files, copy_file, destination_path, hash_contents, path_exists,
+    path_is_regular_file, print_text_diff, read_file_contents, remove_path, resolve_file_source,
+    sync_file_mode, FileSource,
 };
 
 pub struct PlannedFile<'a> {
@@ -189,6 +190,11 @@ pub fn redeploy_component_files(
                     state
                         .sources
                         .insert(key.clone(), relative.to_string_lossy().into_owned());
+                    if file.entry.sudo {
+                        state.privileged.insert(key.clone());
+                    } else {
+                        state.privileged.remove(&key);
+                    }
                 }
                 outcome != FileDeployment::KeptUnmanaged
             }
@@ -201,7 +207,7 @@ pub fn redeploy_component_files(
         }
     }
     for orphan in old.iter().filter(|path| !desired.contains(*path)) {
-        release_file(component, orphan, state)?;
+        release_file(Some(component), &component.name, orphan, state)?;
     }
     Ok(())
 }
@@ -213,16 +219,21 @@ fn deploy_single_file(
     state: &mut State,
 ) -> Result<FileDeployment> {
     deploy_single_file_with_choice(src, dest, entry, state, || {
-        Select::new()
-            .with_prompt("Resolve file conflict")
-            .items(&[
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "File conflict at {} cannot be resolved without an interactive terminal",
+                dest.display()
+            );
+        }
+        crate::menu::select(
+            "Resolve file conflict",
+            &[
                 "Keep local version",
                 "Overwrite with incoming version",
                 "Keep local, save incoming as .new",
-            ])
-            .default(0)
-            .interact()
-            .map_err(Into::into)
+            ],
+            0,
+        )
     })
 }
 
@@ -236,10 +247,11 @@ fn deploy_single_file_with_choice(
     let incoming = std::fs::read(src)?;
     let incoming_hash = hash_contents(&incoming);
     let key = dest.to_string_lossy().into_owned();
-    if dest.exists() && entry.check {
+    if entry.check && path_exists(dest, entry.sudo)? {
         let local = read_file_contents(dest, entry.sudo)?;
         let local_hash = hash_contents(&local);
         if local_hash == incoming_hash {
+            sync_file_mode(src, dest, entry.sudo)?;
             state.hashes.insert(key, incoming_hash);
             return Ok(FileDeployment::Written);
         }
@@ -266,7 +278,7 @@ fn deploy_single_file_with_choice(
                         "{}.new",
                         dest.file_name().unwrap_or_default().to_string_lossy()
                     ));
-                    if new_path.exists() {
+                    if path_exists(&new_path, entry.sudo)? {
                         bail!("Refusing to overwrite existing {}", new_path.display());
                     }
                     copy_file(src, &new_path, entry.sudo)?;
@@ -295,19 +307,22 @@ fn path_needs_sudo(component: &Component, path: &Path) -> bool {
 
 /// Preserve modified files, external repositories, and files another component owns.
 /// On a removal failure keep tracking and return the error so retry remains possible.
-fn release_file(component: &Component, key: &str, state: &mut State) -> Result<()> {
+fn release_file(
+    component: Option<&Component>,
+    component_name: &str,
+    key: &str,
+    state: &mut State,
+) -> Result<()> {
     let shared = state
         .deployed
         .iter()
-        .any(|(name, files)| name != &component.name && files.iter().any(|file| file == key));
+        .any(|(name, files)| name != component_name && files.iter().any(|file| file == key));
     if !shared {
         let path = Path::new(key);
-        let sudo = path_needs_sudo(component, path);
-        if path
-            .try_exists()
-            .with_context(|| format!("Cannot inspect {}", path.display()))?
-        {
-            let unchanged = if path.is_file() {
+        let sudo = state.privileged.contains(key)
+            || component.is_some_and(|c| path_needs_sudo(c, path));
+        if path_exists(path, sudo)? {
+            let unchanged = if path_is_regular_file(path, sudo)? {
                 let contents = read_file_contents(path, sudo)?;
                 state.hashes.get(key) == Some(&hash_contents(&contents))
             } else {
@@ -321,8 +336,9 @@ fn release_file(component: &Component, key: &str, state: &mut State) -> Result<(
         }
         state.hashes.remove(key);
         state.sources.remove(key);
+        state.privileged.remove(key);
     }
-    if let Some(files) = state.deployed.get_mut(&component.name) {
+    if let Some(files) = state.deployed.get_mut(component_name) {
         files.retain(|file| file != key);
     }
     Ok(())
@@ -335,9 +351,19 @@ pub fn undeploy_component_files(component: &Component, state: &mut State) -> Res
         .cloned()
         .unwrap_or_default();
     for file in files {
-        release_file(component, &file, state)?;
+        release_file(Some(component), &component.name, &file, state)?;
     }
     state.deployed.remove(&component.name);
+    Ok(())
+}
+
+/// Undeploy files belonging to a component that was removed or renamed in the manifest.
+pub fn undeploy_orphaned_component(name: &str, state: &mut State) -> Result<()> {
+    let files = state.deployed.get(name).cloned().unwrap_or_default();
+    for file in files {
+        release_file(None, name, &file, state)?;
+    }
+    state.deployed.remove(name);
     Ok(())
 }
 
@@ -506,6 +532,30 @@ mod conflict_tests {
         assert_eq!(
             std::fs::read_to_string(dest.with_file_name("dest.new")).unwrap(),
             "incoming"
+        );
+    }
+
+    #[test]
+    fn redeploy_syncs_mode_changes_when_contents_are_identical() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, config) = fixture();
+        let source = config.dotfiles_dir().join("script");
+        let dest = root.path().join("script");
+        write(&source, "#!/bin/sh\necho hi\n");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let entry: FileEntry =
+            toml::from_str(&format!("src='script'\ndest='{}'", dest.display())).unwrap();
+        let mut state = State::default();
+        deploy_single_file_with_choice(&source, &dest, &entry, &mut state, || Ok(1)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        deploy_single_file_with_choice(&source, &dest, &entry, &mut state, || Ok(1)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o755
         );
     }
 }

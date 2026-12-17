@@ -5,9 +5,9 @@ use std::process::{Command, Output};
 fn run(root: &Path, arguments: &[&str]) -> Output {
     // Full sync always upgrades the system. Never invoke host package tools in tests.
     let tools = tempfile::tempdir().unwrap();
-    if arguments.first() == Some(&"sync") {
+    if arguments.is_empty() || arguments.first() == Some(&"sync") {
         use std::os::unix::fs::PermissionsExt;
-        for name in ["paru", "sudo"] {
+        for name in ["paru", "sudo", "flatpak"] {
             let path = tools.path().join(name);
             fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1129,5 +1129,371 @@ post_deploy=['printf ordinary >> events']
         fs::read_to_string(repo.join("events")).unwrap(),
         "legacyexplicit",
         "Failed package steps must not restart the shell"
+    );
+}
+
+#[test]
+fn privileged_files_in_protected_parent_check_conflicts_and_cleanup_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("data/waysync/repo");
+    let tools = root.path().join("tools");
+    let protected = root.path().join("protected");
+    let calls = root.path().join("calls");
+    fs::create_dir_all(repo.join("dotfiles")).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    fs::create_dir_all(&protected).unwrap();
+    fs::write(repo.join("dotfiles/rule"), "v1").unwrap();
+    let dest = protected.join("rule");
+    fs::write(
+        repo.join("manifest.toml"),
+        format!(
+            "[[components]]\nname='priv'\n[[components.files]]\nsrc='rule'\ndest='{}'\nsudo=true\n",
+            dest.display()
+        ),
+    )
+    .unwrap();
+    // Simulate a root-only directory: chmod 0700 only while fake sudo runs, then restore 0000.
+    let sudo = tools.join("sudo");
+    fs::write(
+        &sudo,
+        format!(
+            r#"#!/bin/sh
+printf 'sudo %s\n' "$*" >> '{0}'
+[ "$1" = -v ] && exit 0
+[ "$1" = -n ] && exit 0
+cmd="$1"; shift
+/usr/bin/chmod 0700 '{1}'
+"/usr/bin/$cmd" "$@"
+status=$?
+/usr/bin/chmod 0000 '{1}'
+exit $status
+"#,
+            calls.display(),
+            protected.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(sudo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waysync"))
+            .args(args)
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("PATH", &tools)
+            .output()
+            .unwrap()
+    };
+
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o000)).unwrap();
+    let install_out = invoke(&["install", "priv"]);
+    assert!(
+        install_out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    // Modify deployed file locally; non-interactive deploy must detect conflict instead of overwriting.
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&dest, "local edit").unwrap();
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(repo.join("dotfiles/rule"), "v2").unwrap();
+    let conflict_out = invoke(&["deploy", "--no-hooks"]);
+    assert!(
+        !conflict_out.status.success(),
+        "Modified privileged file in protected parent must trigger conflict detection"
+    );
+    assert!(String::from_utf8_lossy(&conflict_out.stderr)
+        .contains("cannot be resolved without an interactive terminal"));
+
+    // Restore unmodified v1 content, remove the file entry from manifest, and verify orphan cleanup still uses sudo.
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "local edit");
+    fs::write(&dest, "v1").unwrap();
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(repo.join("manifest.toml"), "[[components]]\nname='priv'\n").unwrap();
+    let orphan_out = invoke(&["deploy", "--no-hooks"]);
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        orphan_out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&orphan_out.stdout),
+        String::from_utf8_lossy(&orphan_out.stderr)
+    );
+    assert!(
+        !dest.exists(),
+        "Orphaned privileged file removed from manifest must be deleted via sudo"
+    );
+}
+
+#[test]
+fn removed_manifest_components_are_reported_and_cleaned_up_by_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("data/waysync/repo");
+    fs::create_dir_all(repo.join("dotfiles")).unwrap();
+    fs::write(repo.join("dotfiles/old"), "old content").unwrap();
+    fs::write(
+        repo.join("manifest.toml"),
+        "[[components]]\nname='obsolete'\n[[components.files]]\nsrc='old'\ndest='$XDG_CONFIG_HOME/obsolete.conf'\n",
+    )
+    .unwrap();
+    assert!(run(root.path(), &["install", "obsolete"]).status.success());
+    let deployed = root.path().join("config/obsolete.conf");
+    assert_eq!(fs::read_to_string(&deployed).unwrap(), "old content");
+
+    // Remove the component from manifest.toml completely.
+    fs::write(repo.join("manifest.toml"), "").unwrap();
+
+    let status = run(root.path(), &["status"]);
+    assert!(status.status.success());
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("obsolete: removed from manifest"),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    let sync = run(root.path(), &["sync"]);
+    assert!(
+        sync.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    assert!(
+        !deployed.exists(),
+        "Unchanged files from removed manifest components must be cleaned up"
+    );
+    let state: toml::Value =
+        fs::read_to_string(root.path().join("state/waysync/state.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+    assert!(state["installed"].as_array().unwrap().is_empty());
+    assert!(state["deployed"].as_table().unwrap().is_empty());
+}
+
+#[test]
+fn non_interactive_env_switch_applies_defaults_for_newly_visible_components() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("data/waysync/repo");
+    fs::create_dir_all(repo.join("dotfiles")).unwrap();
+    fs::write(repo.join("dotfiles/on"), "enabled").unwrap();
+    fs::write(repo.join("dotfiles/off"), "disabled").unwrap();
+    fs::write(
+        repo.join("manifest.toml"),
+        r#"
+[environments]
+available = ["alpha"]
+
+[[components]]
+name = "default-on"
+environments = ["alpha"]
+default = true
+[[components.files]]
+src = "on"
+dest = "$XDG_CONFIG_HOME/default-on"
+
+[[components]]
+name = "default-off"
+environments = ["alpha"]
+default = false
+[[components.files]]
+src = "off"
+dest = "$XDG_CONFIG_HOME/default-off"
+"#,
+    )
+    .unwrap();
+    let output = run(root.path(), &["env", "alpha"]);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("config/default-on")).unwrap(),
+        "enabled"
+    );
+    assert!(!root.path().join("config/default-off").exists());
+}
+
+#[test]
+fn full_sync_does_not_retry_failed_local_package_twice() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("data/waysync/repo");
+    let tools = root.path().join("tools");
+    let calls = root.path().join("calls");
+    fs::create_dir_all(&tools).unwrap();
+    fs::create_dir_all(repo.join("packages/broken")).unwrap();
+    fs::create_dir_all(root.path().join("state/waysync")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", tools.join("sh")).unwrap();
+    fs::write(
+        repo.join("packages/broken/PKGBUILD"),
+        "pkgname=broken\npkgver=1\npkgrel=1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("manifest.toml"),
+        "[[components]]\nname='broken-comp'\npackages=['local:broken']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("state/waysync/state.toml"),
+        "installed=['broken-comp']\n[components]\nbroken-comp=true\n",
+    )
+    .unwrap();
+    let scripts = [
+        ("sudo", "exit 0\n".to_string()),
+        (
+            "paru",
+            format!(
+                "[ \"$1\" = --version ] && exit 0\nprintf 'paru %s\\n' \"$*\" >> '{}'\n[ \"$1\" = -Ui ] && exit 1\nexit 0\n",
+                calls.display()
+            ),
+        ),
+        (
+            "pacman",
+            "if [ \"$1\" = -T ]; then printf '%s\\n' \"$2\"; exit 127; fi\nif [ \"$1\" = -Qq ] && [ -z \"$2\" ]; then exit 0; fi\nexit 1\n".to_string(),
+        ),
+        (
+            "makepkg",
+            "printf 'pkgname = broken\\npkgver = 1\\npkgrel = 1\\n'\n".to_string(),
+        ),
+    ];
+    for (name, body) in scripts {
+        let path = tools.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_waysync"))
+        .arg("sync")
+        .env("XDG_STATE_HOME", root.path().join("state"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("PATH", &tools)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let log = fs::read_to_string(&calls).unwrap();
+    let ui_attempts = log.lines().filter(|line| line.starts_with("paru -Ui")).count();
+    assert_eq!(
+        ui_attempts, 1,
+        "A failed local package build must not be attempted twice in one sync:\n{log}"
+    );
+}
+
+#[test]
+fn bare_waysync_runs_global_update_including_flatpak_and_gui_subcommand_opens_ui() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("data/waysync/repo");
+    let tools = root.path().join("tools");
+    let calls = root.path().join("calls");
+    fs::create_dir_all(&tools).unwrap();
+    fs::create_dir_all(repo.join("dotfiles")).unwrap();
+    fs::create_dir_all(repo.join("packages/localpkg")).unwrap();
+    fs::create_dir_all(root.path().join("state/waysync")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", tools.join("sh")).unwrap();
+    fs::write(
+        repo.join("packages/localpkg/PKGBUILD"),
+        "pkgname=localpkg\npkgver=1\npkgrel=1\n",
+    )
+    .unwrap();
+    fs::write(repo.join("dotfiles/cfg"), "fresh-config").unwrap();
+    fs::write(
+        repo.join("manifest.toml"),
+        "[[components]]\nname='app'\npackages=['local:localpkg']\n[[components.files]]\nsrc='cfg'\ndest='$XDG_CONFIG_HOME/app.conf'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("state/waysync/state.toml"),
+        "installed=['app']\n[components]\napp=true\n",
+    )
+    .unwrap();
+    let scripts = [
+        ("sudo", "exit 0\n".to_string()),
+        (
+            "paru",
+            format!(
+                "[ \"$1\" = --version ] && exit 0\nprintf 'paru %s\\n' \"$*\" >> '{}'\nexit 0\n",
+                calls.display()
+            ),
+        ),
+        (
+            "flatpak",
+            format!(
+                "[ \"$1\" = --version ] && exit 0\nprintf 'flatpak %s\\n' \"$*\" >> '{}'\n[ -f '{}' ] && exit 1\nexit 0\n",
+                calls.display(),
+                root.path().join("fail-flatpak").display()
+            ),
+        ),
+        (
+            "pacman",
+            "case \"$1\" in -Qq) printf 'localpkg\\n';; -Q) printf 'localpkg 1-1\\n';; esac\n"
+                .to_string(),
+        ),
+        (
+            "vercmp",
+            "echo 0\n".to_string(),
+        ),
+        (
+            "makepkg",
+            "printf 'pkgname = localpkg\\npkgver = 1\\npkgrel = 1\\n'\n".to_string(),
+        ),
+    ];
+    for (name, body) in scripts {
+        let path = tools.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waysync"))
+            .args(args)
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("PATH", &tools)
+            .output()
+            .unwrap()
+    };
+
+    // `waysync gui` requires a terminal, while bare `waysync` runs the full update + deploy.
+    let gui_out = invoke(&["gui"]);
+    assert!(!gui_out.status.success());
+    assert!(String::from_utf8_lossy(&gui_out.stderr).contains("interactive terminal"));
+
+    let bare_out = invoke(&[]);
+    assert!(
+        bare_out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&bare_out.stdout),
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+    let log = fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("paru -Syu --repo --ignore localpkg"), "{log}");
+    assert!(
+        log.contains("paru -Su --aur --devel --ignore localpkg"),
+        "{log}"
+    );
+    assert!(log.contains("flatpak update -y --noninteractive"), "{log}");
+    assert_eq!(
+        fs::read_to_string(root.path().join("config/app.conf")).unwrap(),
+        "fresh-config"
+    );
+
+    // A Flatpak failure is reported at the end without blocking dotfile deployment.
+    fs::write(root.path().join("fail-flatpak"), "").unwrap();
+    fs::write(repo.join("dotfiles/cfg"), "after-flatpak-error").unwrap();
+    let fail_out = invoke(&[]);
+    assert!(!fail_out.status.success());
+    assert!(String::from_utf8_lossy(&fail_out.stderr).contains("Flatpak upgrade"));
+    assert_eq!(
+        fs::read_to_string(root.path().join("config/app.conf")).unwrap(),
+        "after-flatpak-error"
     );
 }

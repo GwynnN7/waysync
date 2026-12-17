@@ -82,7 +82,11 @@ fn plan_capture(
     let mut skipped = 0;
     let mut seen = HashSet::new();
     let mut destinations = HashSet::new();
-    for component in manifest.components.iter().filter(|component| component.ask) {
+    for component in manifest
+        .components
+        .iter()
+        .filter(|component| component.ask && component.applies_to(state.profile()))
+    {
         let Some(deployed) = state.deployed.get(&component.name) else {
             continue;
         };
@@ -254,6 +258,16 @@ pub fn run(
 ) -> Result<()> {
     let checkout = checkout.or(state.working_repo.as_deref())
         .context("Choose an authoring checkout: waysync capture --repo ~/Projects/dotfiles (the path is remembered)")?;
+    let needs_interactive_sudo = std::io::stdin().is_terminal()
+        && manifest
+            .components
+            .iter()
+            .filter(|c| c.ask && c.applies_to(state.profile()))
+            .any(|c| {
+                state.deployed.get(&c.name).is_some_and(|d| !d.is_empty())
+                    && c.files.iter().any(|f| f.sudo && f.applies_to(state.profile()))
+            });
+    let _sudo = crate::engine::sudo_session(needs_interactive_sudo)?;
     let plan = plan_capture(config, manifest, state, checkout)?;
     // Don't start copying and only then discover there is no terminal for approval.
     if !options.dry_run
@@ -269,6 +283,7 @@ pub fn run(
     }
     let mut copied = 0;
     let mut skipped = plan.skipped;
+    let mut declined = 0;
     for change in &plan.changes {
         show_change(change);
         if options.dry_run {
@@ -277,6 +292,7 @@ pub fn run(
         let approved = if options.yes {
             !change.conflict || options.force
         } else {
+            crate::menu::normalize_cursor_keys();
             Confirm::new()
                 .with_prompt(if change.conflict {
                     "Overwrite checkout changes?"
@@ -287,7 +303,11 @@ pub fn run(
                 .interact()?
         };
         if !approved {
-            skipped += 1;
+            if options.yes {
+                skipped += 1;
+            } else {
+                declined += 1;
+            }
             println!("  Skipped.");
             continue;
         }
@@ -309,6 +329,9 @@ pub fn run(
             "Captured {copied} file{}.",
             if copied == 1 { "" } else { "s" }
         );
+    }
+    if declined > 0 {
+        println!("{declined} declined.");
     }
     if skipped > 0 {
         println!("{skipped} skipped.");

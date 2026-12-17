@@ -12,7 +12,7 @@ RED="\033[31m"
 RESET="\033[0m"
 
 info() {
-    printf "${BOLD}${CYAN}==>${RESET}${BOLD}%s${RESET}\n" "$*"
+    printf "${BOLD}${CYAN}==>${RESET} ${BOLD}%s${RESET}\n" "$*"
 }
 
 ok() {
@@ -31,7 +31,9 @@ fi
 MISSING_PKGS=()
 
 command -v git >/dev/null 2>&1 || MISSING_PKGS+=("git")
-command -v cc >/dev/null 2>&1 || MISSING_PKGS+=("base-devel")
+if ! command -v cc >/dev/null 2>&1 || ! command -v makepkg >/dev/null 2>&1; then
+    MISSING_PKGS+=("base-devel")
+fi
 command -v cargo >/dev/null 2>&1 || MISSING_PKGS+=("rust")
 
 if (( ${#MISSING_PKGS[@]} > 0 )); then
@@ -65,5 +67,5 @@ else
     printf "\n"
     ok "Installation complete!"
     printf "  Run ${CYAN}waysync init <dotfiles-repo-url>${RESET} to set up your dotfiles.\n"
-    printf "  Then run ${CYAN}waysync${RESET} to manage your system.\n\n"
+    printf "  Then run ${CYAN}waysync gui${RESET} to manage your components, or ${CYAN}waysync${RESET} to update your system.\n\n"
 fi

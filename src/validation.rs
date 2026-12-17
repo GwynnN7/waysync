@@ -17,7 +17,7 @@ pub fn unknown_fields(content: &str) -> Result<Vec<String>> {
             for key in table.keys().filter(|key| !known.contains(&key.as_str())) {
                 warnings.push(format!(
                     "{location}.{key} is ignored.{}",
-                    if key == "post_install" || key == "post_deploy" {
+                    if matches!(key.as_str(), "post_install" | "post_deploy" | "post_reinstall") {
                         " Move hooks before the first [[components.files]] table."
                     } else {
                         " Check the field name."
@@ -162,7 +162,7 @@ pub fn check(config: &AppConfig, checkout: Option<&Path>, all: bool) -> Result<(
         );
         let components = manifest.components_for_profile(profile);
         // Check all visible components, including optional ones, without executing recipes.
-        let names: HashSet<_> = components.iter().map(|c| c.name.as_str()).collect();
+        let mut valid_names = HashSet::new();
         for component in &components {
             if let Err(error) = crate::deploy::preflight(
                 &manifest,
@@ -172,10 +172,12 @@ pub fn check(config: &AppConfig, checkout: Option<&Path>, all: bool) -> Result<(
             ) {
                 println!("  Error: {error:#}");
                 failures += 1;
+            } else {
+                valid_names.insert(component.name.as_str());
             }
         }
         // Only compare components that resolved successfully to avoid hiding collisions.
-        if let Err(error) = crate::deploy::preflight(&manifest, config, profile, &names) {
+        if let Err(error) = crate::deploy::preflight(&manifest, config, profile, &valid_names) {
             if error.to_string().starts_with("Conflicting destinations") {
                 println!("  Error: {error:#}");
                 failures += 1;
@@ -209,13 +211,62 @@ mod tests {
             src = "repo:owner/project"
             dest = "~/project"
             post_deploy = ["reload"]
+            post_reinstall = ["restart"]
         "#,
         )
         .unwrap();
-        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings.len(), 3);
         assert!(warnings.iter().any(|warning| warning.contains("defualt")));
-        assert!(warnings
-            .iter()
-            .any(|warning| warning.contains("Move hooks before")));
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.contains("Move hooks before"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn check_still_reports_collisions_when_another_component_has_a_missing_source() {
+        let (root, config) = crate::test_support::fixture();
+        crate::test_support::write(config.dotfiles_dir().join("ok"), "ok");
+        let dest = root.path().join("shared-dest");
+        crate::test_support::write(
+            config.manifest_path(),
+            &format!(
+                r#"
+                [[components]]
+                name = "broken"
+                [[components.files]]
+                src = "missing"
+                dest = "{}"
+                [[components]]
+                name = "first"
+                [[components.files]]
+                src = "ok"
+                dest = "{}"
+                [[components]]
+                name = "second"
+                [[components.files]]
+                src = "ok"
+                dest = "{}"
+                "#,
+                root.path().join("broken-dest").display(),
+                dest.display(),
+                dest.display(),
+            ),
+        );
+        // Both the missing source AND the destination collision between valid components must be checked.
+        let valid_only = HashSet::from(["first", "second"]);
+        assert!(crate::deploy::preflight(
+            &Manifest::load(&config.manifest_path()).unwrap(),
+            &config,
+            Profile::default(),
+            &valid_only
+        )
+        .unwrap_err()
+        .to_string()
+        .starts_with("Conflicting destinations"));
+        assert!(check(&config, None, false).is_err());
     }
 }

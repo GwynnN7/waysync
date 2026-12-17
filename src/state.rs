@@ -33,6 +33,9 @@ pub struct State {
     /// Tracks which files were deployed per component for clean undeploy.
     #[serde(default)]
     pub deployed: HashMap<String, Vec<String>>,
+    /// Tracks deployed paths that required sudo so orphan cleanup still elevates.
+    #[serde(default)]
+    pub privileged: HashSet<String>,
 }
 
 impl State {

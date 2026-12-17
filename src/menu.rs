@@ -2,7 +2,8 @@
 mod input;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::profile::{Device, Profile};
 use anyhow::Result;
@@ -12,12 +13,131 @@ use dialoguer::{Confirm, Input};
 use crate::manifest::{Component, Manifest};
 use crate::state::State;
 
+static IN_ALT_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Reset DECCKM (Application Cursor Keys) to normal CSI cursor keys so arrow
+/// keys work reliably across both Waysync menus and dialoguer prompts.
+pub fn normalize_cursor_keys() {
+    if io::stdout().is_terminal() {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(b"\x1b[?1l");
+        let _ = stdout.flush();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn restore_terminal_for_signal() {
+    if io::stdout().is_terminal() {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(b"\x1b[?25h\x1b[?1l");
+        if IN_ALT_SCREEN.swap(false, Ordering::SeqCst) {
+            let _ = stdout.write_all(b"\x1b[?1049l");
+        }
+        let _ = stdout.flush();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn enter_raw_mode() -> io::Result<Option<input::RawModeGuard>> {
+    if io::stdin().is_terminal() {
+        Ok(Some(input::RawModeGuard::enter()?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enter_raw_mode() -> io::Result<Option<()>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn with_cooked_mode<T>(f: impl FnOnce() -> T) -> T {
+    input::with_cooked_mode(f)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn with_cooked_mode<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 fn read_key(term: &Term) -> io::Result<Key> {
     #[cfg(target_os = "linux")]
     if std::io::stdin().is_terminal() {
         return input::read_key();
     }
     term.read_key()
+}
+
+/// Inline single-choice prompt using Waysync's key decoder so both normal
+/// (`\x1b[A`) and application (`\x1bOA`) arrow keys always work.
+pub fn select(prompt: &str, items: &[&str], default: usize) -> Result<usize> {
+    anyhow::ensure!(!items.is_empty(), "select prompt requires at least one item");
+    normalize_cursor_keys();
+    let term = Term::stdout();
+    let mut cursor = default.min(items.len() - 1);
+    let _raw = enter_raw_mode()?;
+    let _ = term.hide_cursor();
+
+    let render = |cursor: usize| {
+        for (i, item) in items.iter().enumerate() {
+            if i == cursor {
+                println!(
+                    "  {} {}",
+                    style("❯").cyan().bold(),
+                    style(*item).cyan().bold()
+                );
+            } else {
+                println!("    {}", item);
+            }
+        }
+    };
+
+    let result = (|| -> Result<usize> {
+        println!("  {} {}", style("?").cyan().bold(), style(prompt).bold());
+        render(cursor);
+        loop {
+            match read_key(&term)? {
+                Key::ArrowUp | Key::Char('k') => {
+                    cursor = if cursor == 0 {
+                        items.len() - 1
+                    } else {
+                        cursor - 1
+                    };
+                }
+                Key::ArrowDown | Key::Char('j') | Key::Tab => {
+                    cursor = (cursor + 1) % items.len();
+                }
+                Key::Enter => {
+                    term.move_cursor_up(items.len())?;
+                    for _ in 0..items.len() {
+                        term.clear_line()?;
+                        println!();
+                    }
+                    term.move_cursor_up(items.len())?;
+                    println!("    {}", style(items[cursor]).cyan());
+                    return Ok(cursor);
+                }
+                _ => continue,
+            }
+            term.move_cursor_up(items.len())?;
+            for (i, item) in items.iter().enumerate() {
+                term.clear_line()?;
+                if i == cursor {
+                    println!(
+                        "  {} {}",
+                        style("❯").cyan().bold(),
+                        style(*item).cyan().bold()
+                    );
+                } else {
+                    println!("    {}", item);
+                }
+            }
+        }
+    })();
+
+    let _ = term.show_cursor();
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +166,8 @@ pub struct ComponentSelection {
 enum SelectionMode {
     /// Full declarative state: pre-selects enabled/default; unchecked items are uninstalled.
     Declarative,
+    /// Newly visible components during a profile switch (no system upgrade).
+    ProfileSwitch,
     /// Targeted sync/install: starts empty; only selected items are synced, nothing is uninstalled.
     InstallSpecific,
     /// Targeted uninstall: starts empty; only selected items are uninstalled, nothing is synced.
@@ -90,6 +212,7 @@ pub fn confirm_component_update(component: &str) -> Result<bool> {
         println!("  Skipping optional file update for '{component}' (no interactive terminal).");
         return Ok(false);
     }
+    normalize_cursor_keys();
     Confirm::new()
         .with_prompt(format!("Update '{}'?", component))
         .default(false)
@@ -251,6 +374,7 @@ pub fn show_main_menu(
     navigation: &mut Navigation,
 ) -> Result<MainMenuAction> {
     let term = Term::stdout();
+    let _raw = enter_raw_mode()?;
     let _ = term.hide_cursor();
     let result = main_menu_loop(&term, manifest, profile, navigation);
     let _ = term.show_cursor();
@@ -366,6 +490,14 @@ pub fn show_components_menu(
     run_components_menu(components, state, SelectionMode::Declarative)
 }
 
+/// Newly visible component selection during a profile switch (no system upgrade).
+pub fn show_profile_components_menu(
+    components: &[&Component],
+    state: &State,
+) -> Result<Option<ComponentSelection>> {
+    run_components_menu(components, state, SelectionMode::ProfileSwitch)
+}
+
 /// Targeted component sync/install menu (starts with nothing selected; does not uninstall unselected).
 pub fn show_install_menu(
     components: &[&Component],
@@ -389,25 +521,43 @@ pub fn show_reinstall_menu(
     run_components_menu(components, state, SelectionMode::ReinstallPackages)
 }
 
-pub fn capture_checkout(current: Option<&std::path::Path>) -> Result<std::path::PathBuf> {
+pub fn capture_checkout(current: Option<&std::path::Path>) -> Result<Option<std::path::PathBuf>> {
     render_header(&Term::stdout(), "Capture Local Changes")?;
+    println!("  {}\n", style("Leave empty to cancel and return.").dim());
+    normalize_cursor_keys();
     let input = Input::<String>::new()
         .with_prompt("Dotfiles checkout")
+        .allow_empty(true)
         .with_initial_text(
             current
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         )
         .interact_text()?;
-    Ok(std::path::PathBuf::from(crate::utils::expand_env(&input)))
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(std::path::PathBuf::from(crate::utils::expand_env(
+        trimmed,
+    ))))
 }
 
-pub fn confirm_deploy_hooks() -> Result<bool> {
-    Confirm::new()
-        .with_prompt("Run deployment hooks?")
-        .default(true)
-        .interact()
-        .map_err(Into::into)
+pub fn confirm_deploy_hooks() -> Result<Option<bool>> {
+    render_header(&Term::stdout(), "Deploy Dotfiles")?;
+    match select(
+        "Run post-deploy hooks?",
+        &[
+            "Yes, copy files and run post-deploy hooks",
+            "No, copy files only (--no-hooks)",
+            "Cancel",
+        ],
+        0,
+    )? {
+        0 => Ok(Some(true)),
+        1 => Ok(Some(false)),
+        _ => Ok(None),
+    }
 }
 
 fn run_components_menu(
@@ -422,9 +572,13 @@ fn run_components_menu(
     }
 
     let term = Term::stdout();
-    let _ = term.hide_cursor();
-    let res = components_menu_loop(&term, components, state, mode);
-    let _ = term.show_cursor();
+    let res = {
+        let _raw = enter_raw_mode()?;
+        let _ = term.hide_cursor();
+        let res = components_menu_loop(&term, components, state, mode);
+        let _ = term.show_cursor();
+        res
+    };
     let Some(selection) = res? else {
         return Ok(None);
     };
@@ -435,14 +589,20 @@ fn run_components_menu(
         .collect();
     term.clear_screen()?;
     match mode {
-        SelectionMode::Declarative => {
+        SelectionMode::Declarative | SelectionMode::ProfileSwitch => {
             let installs = selection
                 .enabled
                 .iter()
                 .filter(|name| !state.is_installed(name))
                 .count();
+            let prefix = if mode == SelectionMode::Declarative {
+                "Full upgrade"
+            } else {
+                "Profile switch"
+            };
             println!(
-                "  Full upgrade  ·  Install {}  ·  Deploy {}  ·  Remove {}",
+                "  {}  ·  Install {}  ·  Deploy {}  ·  Remove {}",
+                prefix,
                 installs,
                 selection.enabled.len() - installs,
                 removals.len()
@@ -466,6 +626,7 @@ fn run_components_menu(
                 .join(", ")
         );
     }
+    normalize_cursor_keys();
     if Confirm::new()
         .with_prompt("Apply?")
         .default(removals.is_empty())
@@ -495,7 +656,7 @@ fn components_menu_loop(
     }
 
     let mut selected_set: HashSet<String> = HashSet::new();
-    if mode == SelectionMode::Declarative {
+    if matches!(mode, SelectionMode::Declarative | SelectionMode::ProfileSwitch) {
         for comp in components {
             let is_on = state
                 .components
@@ -513,6 +674,7 @@ fn components_menu_loop(
 
     let header_title = match mode {
         SelectionMode::Declarative => "Manage Components",
+        SelectionMode::ProfileSwitch => "Select New Profile Components",
         SelectionMode::InstallSpecific => "Install Components",
         SelectionMode::UninstallSpecific => "Uninstall Components",
         SelectionMode::ReinstallPackages => "Reinstall Packages",
@@ -594,7 +756,7 @@ fn components_menu_loop(
             style(" ").dim()
         };
         let l_save = match mode {
-            SelectionMode::Declarative => {
+            SelectionMode::Declarative | SelectionMode::ProfileSwitch => {
                 if cursor == save_idx {
                     style("💾 Apply Selection").green().bold()
                 } else {
@@ -665,7 +827,7 @@ fn components_menu_loop(
                     category_components_loop(term, cat, comps, state, &mut selected_set, mode)?;
                 } else if cursor == save_idx {
                     match mode {
-                        SelectionMode::Declarative => {
+                        SelectionMode::Declarative | SelectionMode::ProfileSwitch => {
                             let mut enabled = Vec::new();
                             let mut disabled = Vec::new();
                             for comp in components {
@@ -850,10 +1012,13 @@ fn category_components_loop(
             }
             Key::Char('/') => {
                 let _ = term.show_cursor();
-                query = Input::<String>::new()
-                    .with_prompt("Filter (empty clears)")
-                    .allow_empty(true)
-                    .interact_text()?;
+                normalize_cursor_keys();
+                query = with_cooked_mode(|| {
+                    Input::<String>::new()
+                        .with_prompt("Filter (empty clears)")
+                        .allow_empty(true)
+                        .interact_text()
+                })?;
                 let _ = term.hide_cursor();
                 cursor = 0;
             }
@@ -891,6 +1056,7 @@ pub fn show_environment_menu(
     }
 
     let term = Term::stdout();
+    let _raw = enter_raw_mode()?;
     let _ = term.hide_cursor();
     let res = environment_menu_loop(&term, &envs, current, "Select Environment");
     let _ = term.show_cursor();
@@ -1005,6 +1171,11 @@ fn status_lines(manifest: &Manifest, state: &State) -> Vec<String> {
         "  Installed status is tracked by Waysync; external packages are not scanned.".into(),
     );
     let components = manifest.components_for_profile(state.profile());
+    let manifest_names: HashSet<&str> = manifest
+        .components
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
     for component in &manifest.components {
         if !component.applies_to(state.profile()) && state.is_installed(&component.name) {
             lines.push(format!(
@@ -1012,6 +1183,21 @@ fn status_lines(manifest: &Manifest, state: &State) -> Vec<String> {
                 component.name
             ));
         }
+    }
+    let mut removed_from_manifest: Vec<&str> = state
+        .installed
+        .iter()
+        .flatten()
+        .chain(state.deployed.keys())
+        .map(String::as_str)
+        .filter(|name| !manifest_names.contains(name))
+        .collect();
+    removed_from_manifest.sort_unstable();
+    removed_from_manifest.dedup();
+    for name in removed_from_manifest {
+        lines.push(format!(
+            "  ! {name}: removed from manifest; cleanup pending (run sync or uninstall)"
+        ));
     }
 
     if components.is_empty() {
@@ -1091,6 +1277,7 @@ pub fn show_status_menu(manifest: &Manifest, state: &State) -> Result<()> {
     let term = Term::stdout();
     let lines = status_lines(manifest, state);
     let mut offset = 0usize;
+    let _raw = enter_raw_mode()?;
     let _ = term.hide_cursor();
 
     let result = (|| -> Result<()> {
@@ -1149,6 +1336,7 @@ fn visible_range(
 pub fn show_device_menu(current: Option<Device>) -> Result<Option<Option<Device>>> {
     let term = Term::stdout();
     let label = current.map(|device| device.to_string());
+    let _raw = enter_raw_mode()?;
     let _ = term.hide_cursor();
     let result = environment_menu_loop(
         &term,
@@ -1171,23 +1359,26 @@ pub fn show_device_menu(current: Option<Device>) -> Result<Option<Option<Device>
 pub struct ScreenGuard;
 impl ScreenGuard {
     pub fn enter(term: &Term) -> Result<Self> {
-        print!("\x1b[?1049h");
+        IN_ALT_SCREEN.store(true, Ordering::SeqCst);
+        print!("\x1b[?1049h\x1b[?1l");
         term.flush()?;
         Ok(Self)
     }
 }
 impl Drop for ScreenGuard {
     fn drop(&mut self) {
+        IN_ALT_SCREEN.store(false, Ordering::SeqCst);
         let term = Term::stdout();
         let _ = term.show_cursor();
-        print!("\x1b[?1049l");
+        print!("\x1b[?1049l\x1b[?1l");
         let _ = term.flush();
     }
 }
 
 /// Preserve command output in scrollback and keep recoverable errors in the app.
 pub fn with_visible_output(term: &Term, operation: impl FnOnce() -> Result<()>) -> Result<()> {
-    print!("\x1b[?1049l");
+    IN_ALT_SCREEN.store(false, Ordering::SeqCst);
+    print!("\x1b[?1049l\x1b[?1l");
     let _ = term.show_cursor();
     term.flush()?;
     match operation() {
@@ -1195,7 +1386,8 @@ pub fn with_visible_output(term: &Term, operation: impl FnOnce() -> Result<()>) 
         Err(error) => eprintln!("\nError: {error:#}"),
     }
     wait_for_enter()?;
-    print!("\x1b[?1049h");
+    IN_ALT_SCREEN.store(true, Ordering::SeqCst);
+    print!("\x1b[?1049h\x1b[?1l");
     term.flush()?;
     Ok(())
 }

@@ -232,11 +232,127 @@ pub fn collect_directory_files(
     Ok(result)
 }
 
+/// Check whether a destination path exists, using sudo when required so
+/// protected parent directories (e.g. `/etc/sudoers.d`) do not masquerade as absent.
+pub fn path_exists(path: &Path, sudo: bool) -> Result<bool> {
+    if sudo {
+        let output = Command::new("sudo")
+            .args(["test", "-e"])
+            .arg(path)
+            .output()
+            .with_context(|| format!("Failed to inspect {} with sudo", path.display()))?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "sudo test -e failed for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    } else {
+        path.try_exists()
+            .with_context(|| format!("Cannot inspect {}", path.display()))
+    }
+}
+
+/// Check whether a path is a regular file (following symlinks), using sudo when required.
+pub fn path_is_regular_file(path: &Path, sudo: bool) -> Result<bool> {
+    if sudo {
+        let output = Command::new("sudo")
+            .args(["test", "-f"])
+            .arg(path)
+            .output()
+            .with_context(|| format!("Failed to inspect {} with sudo", path.display()))?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(
+                "sudo test -f failed for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    } else {
+        match fs::metadata(path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+        }
+    }
+}
+
+/// Ensure an already-matching destination has the expected file mode (e.g. executable bits
+/// or 0440 for `/etc/sudoers.d`).
+#[cfg(unix)]
+pub fn sync_file_mode(src: &Path, dest: &Path, sudo: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let expected = if sudo && dest.starts_with("/etc/sudoers.d") {
+        0o440
+    } else {
+        fs::metadata(src)?.permissions().mode() & 0o777
+    };
+
+    if sudo {
+        let output = Command::new("sudo")
+            .args(["stat", "-c", "%a", "--"])
+            .arg(dest)
+            .output()
+            .with_context(|| format!("Failed to inspect permissions of {}", dest.display()))?;
+        if !output.status.success() {
+            bail!(
+                "sudo stat failed for {}: {}",
+                dest.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let trimmed = stdout.trim();
+        if let Ok(current) = u32::from_str_radix(trimmed, 8) {
+            if (current & 0o777) != expected {
+                let mode = format!("{expected:04o}");
+                run_cmd_args(
+                    "sudo",
+                    &[
+                        std::ffi::OsStr::new("chmod"),
+                        std::ffi::OsStr::new(&mode),
+                        std::ffi::OsStr::new("--"),
+                        dest.as_os_str(),
+                    ],
+                )?;
+            }
+        }
+    } else {
+        let current = fs::metadata(dest)?.permissions().mode() & 0o777;
+        if current != expected {
+            fs::set_permissions(dest, fs::Permissions::from_mode(expected))
+                .with_context(|| format!("Failed to update permissions on {}", dest.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn sync_file_mode(_src: &Path, _dest: &Path, _sudo: bool) -> Result<()> {
+    Ok(())
+}
+
 /// Copy beside the destination and atomically replace it, preserving executable bits.
 pub fn copy_file(src: &Path, dest: &Path, sudo: bool) -> Result<()> {
+    use std::ffi::OsStr;
+
     let parent = dest.parent().context("Destination has no parent")?;
     if sudo {
-        run_cmd("sudo", &["mkdir", "-p", "--", &parent.to_string_lossy()])?;
+        run_cmd_args(
+            "sudo",
+            &[
+                OsStr::new("mkdir"),
+                OsStr::new("-p"),
+                OsStr::new("--"),
+                parent.as_os_str(),
+            ],
+        )?;
         // Allocate securely rather than using a predictable PID-based filename.
         let output = Command::new("sudo")
             .args(["mktemp", "-p"])
@@ -252,30 +368,43 @@ pub fn copy_file(src: &Path, dest: &Path, sudo: bool) -> Result<()> {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        let temp = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+        let temp = PathBuf::from(
+            String::from_utf8(output.stdout)?.trim_end_matches(['\r', '\n']),
+        );
         let result = (|| -> Result<()> {
-            run_cmd(
+            run_cmd_args(
                 "sudo",
                 &[
-                    "cp",
-                    "--preserve=mode",
-                    "--",
-                    &src.to_string_lossy(),
-                    &temp.to_string_lossy(),
+                    OsStr::new("cp"),
+                    OsStr::new("--preserve=mode"),
+                    OsStr::new("--"),
+                    src.as_os_str(),
+                    temp.as_os_str(),
                 ],
             )?;
             if dest.starts_with("/etc/sudoers.d") {
-                run_cmd("sudo", &["chmod", "0440", "--", &temp.to_string_lossy()])?;
-                run_cmd("sudo", &["visudo", "-cf", &temp.to_string_lossy()])?;
+                run_cmd_args(
+                    "sudo",
+                    &[
+                        OsStr::new("chmod"),
+                        OsStr::new("0440"),
+                        OsStr::new("--"),
+                        temp.as_os_str(),
+                    ],
+                )?;
+                run_cmd_args(
+                    "sudo",
+                    &[OsStr::new("visudo"), OsStr::new("-cf"), temp.as_os_str()],
+                )?;
             }
-            run_cmd(
+            run_cmd_args(
                 "sudo",
                 &[
-                    "mv",
-                    "-fT",
-                    "--",
-                    &temp.to_string_lossy(),
-                    &dest.to_string_lossy(),
+                    OsStr::new("mv"),
+                    OsStr::new("-fT"),
+                    OsStr::new("--"),
+                    temp.as_os_str(),
+                    dest.as_os_str(),
                 ],
             )
         })();
@@ -303,12 +432,30 @@ pub fn copy_file(src: &Path, dest: &Path, sudo: bool) -> Result<()> {
 
 /// Remove a file or directory, optionally with sudo.
 pub fn remove_path(path: &Path, sudo: bool) -> Result<()> {
-    if !path.exists() {
+    use std::ffi::OsStr;
+
+    if sudo {
+        // Do not call unprivileged stat on privileged paths; `rm -f` is idempotent.
+        run_cmd_args(
+            "sudo",
+            &[
+                OsStr::new("rm"),
+                OsStr::new("-f"),
+                OsStr::new("--"),
+                path.as_os_str(),
+            ],
+        )?;
         return Ok(());
     }
-    if sudo {
-        run_cmd("sudo", &["rm", "-f", "--", &path.to_string_lossy()])?;
-    } else if path.is_dir() {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect path for removal: {}", path.display()))
+        }
+    };
+    if metadata.is_dir() {
         fs::remove_dir_all(path)
             .with_context(|| format!("Failed to remove directory: {}", path.display()))?;
     } else {
@@ -335,17 +482,18 @@ pub fn read_file_contents(path: &Path, sudo: bool) -> Result<Vec<u8>> {
     }
 }
 
-/// Run a command and check its exit status.
-fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
+/// Run a command with OsStr arguments and check its exit status.
+fn run_cmd_args(program: &str, args: &[&std::ffi::OsStr]) -> Result<()> {
     let status = Command::new(program)
         .args(args)
         .status()
-        .with_context(|| format!("Failed to run: {} {}", program, args.join(" ")))?;
+        .with_context(|| format!("Failed to run: {}", program))?;
     if !status.success() {
+        let rendered: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
         bail!(
             "{} {} failed with exit code {:?}",
             program,
-            args.join(" "),
+            rendered.join(" "),
             status.code()
         );
     }

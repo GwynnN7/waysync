@@ -77,7 +77,10 @@ enum Commands {
         #[arg(required = true)]
         components: Vec<String>,
     },
-    /// Upgrade system/AUR/local packages, reconcile components, and deploy files
+    /// Open the interactive terminal UI
+    #[command(alias = "tui")]
+    Gui,
+    /// Upgrade system/AUR/Flatpak/local packages, reconcile components, and deploy files (default)
     Sync,
     /// Show active profile and component status
     Status,
@@ -131,6 +134,7 @@ fn main() -> Result<()> {
         menu::show_status(&manifest, &state);
         return Ok(());
     }
+    reject_root()?;
     config.ensure_dirs()?;
     // Kernel-held lock releases on exit or crash; no stale PID file to remove.
     let _lock = lock(&config)?;
@@ -199,9 +203,13 @@ fn main() -> Result<()> {
                 },
             )
         }
-        Some(Commands::Sync) => {
+        Some(Commands::Sync) | None => {
             let (manifest, mut state) = load(&config)?;
             engine::full_sync(&config, &manifest, &mut state, None)
+        }
+        Some(Commands::Gui) => {
+            require_terminal()?;
+            cmd_interactive(&config)
         }
         Some(Commands::Env { name }) => {
             let (manifest, mut state) = load(&config)?;
@@ -248,10 +256,6 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        None => {
-            require_terminal()?;
-            cmd_interactive(&config)
-        }
         Some(Commands::Status | Commands::Check { .. }) => unreachable!(),
     }
 }
@@ -265,6 +269,16 @@ fn lock(config: &AppConfig) -> Result<File> {
     file.try_lock()
         .context("Another Waysync operation is running")?;
     Ok(file)
+}
+
+fn reject_root() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if rustix::process::geteuid().is_root() {
+        bail!(
+            "Do not run Waysync as root (e.g. via sudo). Waysync elevates automatically when needed, and makepkg refuses to run as root."
+        );
+    }
+    Ok(())
 }
 
 fn require_terminal() -> Result<()> {
@@ -321,7 +335,7 @@ fn cmd_init(config: &AppConfig, url: &str) -> Result<()> {
         }
         state.save(&config.state_file)?;
     }
-    println!("Repository initialized. Run 'waysync check' to inspect it, then 'waysync' to choose components.");
+    println!("Repository initialized. Run 'waysync check' to inspect it, then 'waysync gui' to choose components.");
     Ok(())
 }
 
@@ -402,16 +416,30 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
                 if let Some(environment) =
                     menu::show_environment_menu(&manifest, state.active_environment.as_deref())?
                 {
-                    let device = state.active_device;
+                    let new_profile = Profile {
+                        environment: environment.as_deref(),
+                        device: state.active_device,
+                    };
+                    if state.profile() == new_profile {
+                        continue;
+                    }
+                    let newly_visible =
+                        engine::newly_visible_components(&manifest, state.profile(), new_profile);
+                    let selection = if newly_visible.is_empty() {
+                        None
+                    } else {
+                        match menu::show_profile_components_menu(&newly_visible, &state)? {
+                            Some(selection) => Some(selection),
+                            None => continue,
+                        }
+                    };
                     menu::with_visible_output(&term, || {
-                        engine::change_profile(
+                        engine::change_profile_with_selection(
                             config,
                             &manifest,
                             &mut state,
-                            Profile {
-                                environment: environment.as_deref(),
-                                device,
-                            },
+                            new_profile,
+                            selection,
                         )
                         .map(|_| ())
                     })?;
@@ -420,15 +448,30 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
             MainMenuAction::ChangeDevice => {
                 if let Some(device) = menu::show_device_menu(state.active_device)? {
                     let environment = state.active_environment.clone();
+                    let new_profile = Profile {
+                        environment: environment.as_deref(),
+                        device,
+                    };
+                    if state.profile() == new_profile {
+                        continue;
+                    }
+                    let newly_visible =
+                        engine::newly_visible_components(&manifest, state.profile(), new_profile);
+                    let selection = if newly_visible.is_empty() {
+                        None
+                    } else {
+                        match menu::show_profile_components_menu(&newly_visible, &state)? {
+                            Some(selection) => Some(selection),
+                            None => continue,
+                        }
+                    };
                     menu::with_visible_output(&term, || {
-                        engine::change_profile(
+                        engine::change_profile_with_selection(
                             config,
                             &manifest,
                             &mut state,
-                            Profile {
-                                environment: environment.as_deref(),
-                                device,
-                            },
+                            new_profile,
+                            selection,
                         )
                         .map(|_| ())
                     })?;
@@ -443,22 +486,24 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
                 })?;
             }
             MainMenuAction::DeployDotfiles => {
-                let run_hooks = menu::confirm_deploy_hooks()?;
-                menu::with_visible_output(&term, || {
-                    engine::deploy_installed(config, &manifest, &mut state, &[], run_hooks)
-                })?;
+                if let Some(run_hooks) = menu::confirm_deploy_hooks()? {
+                    menu::with_visible_output(&term, || {
+                        engine::deploy_installed(config, &manifest, &mut state, &[], run_hooks)
+                    })?;
+                }
             }
             MainMenuAction::CaptureChanges => {
-                let checkout = menu::capture_checkout(state.working_repo.as_deref())?;
-                menu::with_visible_output(&term, || {
-                    capture::run(
-                        config,
-                        &manifest,
-                        &mut state,
-                        Some(&checkout),
-                        capture::CaptureOptions::default(),
-                    )
-                })?;
+                if let Some(checkout) = menu::capture_checkout(state.working_repo.as_deref())? {
+                    menu::with_visible_output(&term, || {
+                        capture::run(
+                            config,
+                            &manifest,
+                            &mut state,
+                            Some(&checkout),
+                            capture::CaptureOptions::default(),
+                        )
+                    })?;
+                }
             }
             MainMenuAction::Check => {
                 menu::with_visible_output(&term, || validation::check(config, None, false))?;

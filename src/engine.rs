@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
@@ -13,8 +15,10 @@ use crate::profile::Profile;
 use crate::state::State;
 use crate::{deploy, hooks, packages};
 
+static SUDO_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// Keep sudo alive without intercepting commands or changing PATH.
-struct SudoSession {
+pub struct SudoSession {
     stop: Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -25,18 +29,27 @@ impl Drop for SudoSession {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        SUDO_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
-fn sudo_session(required: bool) -> Result<Option<SudoSession>> {
+pub fn sudo_session(required: bool) -> Result<Option<SudoSession>> {
     if !required {
         return Ok(None);
     }
-    let status = std::process::Command::new("sudo")
-        .arg("-v")
-        .status()
-        .context("Failed to request administrator authentication")?;
+    if SUDO_ACTIVE.swap(true, Ordering::SeqCst) {
+        // An outer operation is already refreshing sudo credentials.
+        return Ok(None);
+    }
+    let status = match std::process::Command::new("sudo").arg("-v").status() {
+        Ok(status) => status,
+        Err(error) => {
+            SUDO_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(error).context("Failed to request administrator authentication");
+        }
+    };
     if !status.success() {
+        SUDO_ACTIVE.store(false, Ordering::SeqCst);
         bail!("Administrator authentication was not accepted");
     }
     let (stop, receiver) = mpsc::channel();
@@ -58,18 +71,88 @@ fn sudo_session(required: bool) -> Result<Option<SudoSession>> {
     }))
 }
 
-fn requires_sudo(component: &Component) -> bool {
+fn requires_sudo(component: &Component, profile: Profile<'_>) -> bool {
     !component.packages.is_empty()
-        || component.files.iter().any(|file| file.sudo)
+        || component
+            .files
+            .iter()
+            .any(|file| file.sudo && file.applies_to(profile))
         || component
             .post_install
             .iter()
             .chain(&component.post_deploy)
-            .any(|hook| {
-                hook.cmd()
-                    .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                    .any(|token| matches!(token, "sudo" | "hyprpm" | "pkexec"))
-            })
+            .filter(|hook| hook.applies_to(profile))
+            .any(|hook| hook_requires_sudo(hook.cmd()))
+}
+
+fn removal_requires_sudo(component: &Component, state: &State) -> bool {
+    !component.packages.is_empty()
+        || component.files.iter().any(|file| file.sudo)
+        || component_has_privileged_deployed(state, &component.name)
+}
+
+fn component_has_privileged_deployed(state: &State, name: &str) -> bool {
+    state.deployed.get(name).is_some_and(|paths| {
+        paths
+            .iter()
+            .any(|path| state.privileged.contains(path))
+    })
+}
+
+fn orphaned_component_names(manifest: &Manifest, state: &State) -> Vec<String> {
+    let known: HashSet<&str> = manifest
+        .components
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut orphans: Vec<String> = state
+        .installed
+        .iter()
+        .flatten()
+        .chain(state.deployed.keys())
+        .filter(|name| !known.contains(name.as_str()))
+        .cloned()
+        .collect();
+    orphans.sort();
+    orphans.dedup();
+    orphans
+}
+
+fn remove_orphaned_components(
+    names: &[String],
+    config: &AppConfig,
+    state: &mut State,
+) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let needs_sudo = names
+        .iter()
+        .any(|name| component_has_privileged_deployed(state, name));
+    let _sudo = sudo_session(needs_sudo)?;
+    for name in names {
+        println!(
+            "\n  {} {} (removed from manifest)",
+            style("[-]").red(),
+            name
+        );
+        deploy::undeploy_orphaned_component(name, state)?;
+        state.mark_installed(name, false);
+        state.components.remove(name);
+        state.save(&config.state_file)?;
+    }
+    Ok(())
+}
+
+fn dedup_preserve_order(items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.as_str()) {
+            out.push(item.clone());
+        }
+    }
+    out
 }
 
 fn retained_packages(
@@ -256,8 +339,12 @@ fn finish_with_issues(errors: &[String]) -> Result<()> {
 fn repair_missing_packages(
     config: &AppConfig,
     repairs: &[(&Component, Vec<String>)],
+    already_failed_specs: &HashSet<String>,
 ) -> RepairReport {
-    let mut attempted: HashMap<String, bool> = HashMap::new();
+    let mut attempted: HashMap<String, bool> = already_failed_specs
+        .iter()
+        .map(|spec| (spec.clone(), true))
+        .collect();
     let mut report = RepairReport::default();
     for (component, specs) in repairs {
         for spec in specs {
@@ -291,16 +378,33 @@ pub fn apply_changes(
     state: &mut State,
     selection: &ComponentSelection,
 ) -> Result<()> {
-    for name in &selection.disabled {
-        if manifest.find_component(name).is_none() {
-            bail!("Unknown component: {name}");
-        }
-        if selection.enabled.contains(name) {
+    apply_changes_with_skipped_specs(config, manifest, state, selection, &HashSet::new())
+}
+
+fn apply_changes_with_skipped_specs(
+    config: &AppConfig,
+    manifest: &Manifest,
+    state: &mut State,
+    selection: &ComponentSelection,
+    already_failed_specs: &HashSet<String>,
+) -> Result<()> {
+    let enabled_names = dedup_preserve_order(&selection.enabled);
+    let disabled_names = dedup_preserve_order(&selection.disabled);
+    let mut orphan_removals = Vec::new();
+    for name in &disabled_names {
+        if enabled_names.contains(name) {
             bail!("Component '{name}' cannot be installed and uninstalled together");
+        }
+        if manifest.find_component(name).is_none() {
+            if state.is_installed(name) {
+                orphan_removals.push(name.clone());
+            } else {
+                bail!("Unknown component: {name}");
+            }
         }
     }
     let mut candidates = Vec::new();
-    for name in &selection.enabled {
+    for name in &enabled_names {
         let component = manifest
             .find_component(name)
             .with_context(|| format!("Unknown component: {name}"))?;
@@ -309,31 +413,25 @@ pub fn apply_changes(
         }
         candidates.push(component);
     }
-    let repairs = audit_installed_packages(config, candidates, state)?;
+    let repairs = audit_installed_packages(config, candidates.iter().copied(), state)?;
     let mut selected = Vec::new();
-    for name in &selection.enabled {
-        let component = manifest
-            .find_component(name)
-            .with_context(|| format!("Unknown component: {name}"))?;
-        if !component.applies_to(state.profile()) {
-            bail!("Component '{name}' does not apply to the active profile");
-        }
+    for component in &candidates {
         if component.ask
-            && state.is_installed(name)
+            && state.is_installed(&component.name)
             && !selection.skip_ask
-            && !menu::confirm_component_update(name)?
+            && !menu::confirm_component_update(&component.name)?
         {
             continue;
         }
-        selected.push(component);
+        selected.push(*component);
     }
     let mut final_names: HashSet<_> = manifest
-        .components_for_profile(state.profile())
-        .into_iter()
+        .components
+        .iter()
         .filter(|c| state.is_installed(&c.name))
         .map(|c| c.name.as_str())
         .collect();
-    for name in &selection.disabled {
+    for name in &disabled_names {
         final_names.remove(name.as_str());
     }
     final_names.extend(selected.iter().map(|c| c.name.as_str()));
@@ -346,8 +444,7 @@ pub fn apply_changes(
         .map(|c| c.name.as_str())
         .collect();
     deploy::preflight(manifest, config, state.profile(), &installing)?;
-    let removals: Vec<_> = selection
-        .disabled
+    let removals: Vec<_> = disabled_names
         .iter()
         .filter(|name| state.is_installed(name))
         .filter_map(|name| manifest.find_component(name))
@@ -357,22 +454,42 @@ pub fn apply_changes(
     } else {
         retained_packages(manifest, config, &final_names)?
     };
+    let has_new_repairs = repairs
+        .iter()
+        .any(|(_, specs)| specs.iter().any(|s| !already_failed_specs.contains(s)));
     let _sudo = sudo_session(
-        !repairs.is_empty()
+        has_new_repairs
             || selected.iter().any(|c| apply_requires_sudo(c, state))
-            || removals.iter().any(|c| requires_sudo(c)),
+            || removals.iter().any(|c| removal_requires_sudo(c, state))
+            || orphan_removals
+                .iter()
+                .any(|name| component_has_privileged_deployed(state, name)),
     )?;
-    let mut report = repair_missing_packages(config, &repairs);
-    if !selection.disabled.is_empty() {
-        for name in &selection.disabled {
-            state.components.insert(name.clone(), false);
+    let mut report = repair_missing_packages(config, &repairs, already_failed_specs);
+    if !disabled_names.is_empty() {
+        for name in &disabled_names {
+            if manifest.find_component(name).is_some() {
+                state.components.insert(name.clone(), false);
+            }
         }
         state.save(&config.state_file)?;
         let result = remove_components(&removals, config, state, &retained);
         checkpoint(config, state, result)?;
+        let orphan_result = remove_orphaned_components(&orphan_removals, config, state);
+        checkpoint(config, state, orphan_result)?;
+    }
+    // Persist desired enabled state for all requested components, even if an optional
+    // ask=true file update was declined this run.
+    let mut enabled_state_changed = false;
+    for component in &candidates {
+        if state.components.insert(component.name.clone(), true) != Some(true) {
+            enabled_state_changed = true;
+        }
+    }
+    if enabled_state_changed && selected.is_empty() {
+        state.save(&config.state_file)?;
     }
     for component in selected {
-        state.components.insert(component.name.clone(), true);
         if report.failed_components.contains(&component.name) {
             state.save(&config.state_file)?;
             println!(
@@ -404,7 +521,10 @@ pub fn deploy_installed(
     let _sudo = sudo_session(
         components
             .iter()
-            .any(|c| deployment_requires_sudo(c, state.profile(), run_hooks)),
+            .any(|c| {
+                deployment_requires_sudo(c, state.profile(), run_hooks)
+                    || component_has_privileged_deployed(state, &c.name)
+            }),
     )?;
     for component in components {
         if component.ask && names.is_empty() && !menu::confirm_component_update(&component.name)? {
@@ -470,7 +590,11 @@ pub fn reinstall_packages(
         .into_iter()
         .filter(|c| !c.packages.is_empty())
         .collect();
-    let _sudo = sudo_session(!components.is_empty())?;
+    if components.is_empty() {
+        println!("No packages to reinstall for the selected component(s).");
+        return Ok(());
+    }
+    let _sudo = sudo_session(true)?;
     let mut errors = Vec::new();
     for component in components {
         let failures_before = errors.len();
@@ -520,9 +644,10 @@ fn hook_requires_sudo(command: &str) -> bool {
 
 fn apply_requires_sudo(component: &Component, state: &State) -> bool {
     if !state.is_installed(&component.name) {
-        return requires_sudo(component);
+        return requires_sudo(component, state.profile());
     }
     deployment_requires_sudo(component, state.profile(), true)
+        || component_has_privileged_deployed(state, &component.name)
         || (state.pending_install.contains(&component.name)
             && component
                 .post_install
@@ -563,7 +688,7 @@ pub fn full_sync(
     {
         packages::installed_package_names()?;
     }
-    let mut local_specs: Vec<_> = manifest
+    let mut all_local_specs: Vec<_> = manifest
         .components
         .iter()
         .filter(|c| active.contains(c.name.as_str()))
@@ -571,25 +696,66 @@ pub fn full_sync(
         .filter(|spec| spec.starts_with("local:"))
         .cloned()
         .collect();
-    local_specs.sort();
-    local_specs.dedup();
+    all_local_specs.sort();
+    all_local_specs.dedup();
+    // Only refresh already-installed local recipes during the upgrade phase; newly enabled
+    // components build their local packages once inside install_component after removals.
+    let mut installed_local_specs: Vec<_> = manifest
+        .components
+        .iter()
+        .filter(|c| active.contains(c.name.as_str()) && state.is_installed(&c.name))
+        .flat_map(|c| c.packages.iter())
+        .filter(|spec| spec.starts_with("local:"))
+        .cloned()
+        .collect();
+    installed_local_specs.sort();
+    installed_local_specs.dedup();
     // Custom recipes must not accidentally be upgraded from an AUR recipe of the same name.
     let mut ignored = Vec::new();
-    for spec in &local_specs {
+    for spec in &all_local_specs {
         ignored.extend(packages::names_for_package_audit(spec, &config.repo_dir)?);
     }
     ignored.sort();
     ignored.dedup();
     let _sudo = sudo_session(true)?;
     let mut errors = packages::upgrade_system(&ignored)?;
-    for spec in local_specs {
+    let mut failed_local_specs = HashSet::new();
+    for spec in installed_local_specs {
         if let Err(error) = packages::update_local_package(&spec, &config.repo_dir) {
             errors.push(format!("{spec}: {error:#}"));
+            failed_local_specs.insert(spec);
         }
     }
     let result = match selection {
-        Some(selection) => apply_changes(config, manifest, state, selection),
-        None => sync_enabled(config, manifest, state),
+        Some(selection) => {
+            // Reconcile inactive-profile components and components removed from the manifest,
+            // matching CLI `sync` behavior.
+            let orphans = orphaned_component_names(manifest, state);
+            let orphan_res = remove_orphaned_components(&orphans, config, state);
+            checkpoint(config, state, orphan_res)?;
+            let inactive: Vec<_> = manifest
+                .components
+                .iter()
+                .filter(|c| {
+                    state.is_installed(&c.name)
+                        && !active.contains(c.name.as_str())
+                        && !selection.disabled.contains(&c.name)
+                })
+                .collect();
+            if !inactive.is_empty() {
+                let retained = retained_packages(manifest, config, &active)?;
+                let inactive_res = remove_components(&inactive, config, state, &retained);
+                checkpoint(config, state, inactive_res)?;
+            }
+            apply_changes_with_skipped_specs(
+                config,
+                manifest,
+                state,
+                selection,
+                &failed_local_specs,
+            )
+        }
+        None => sync_enabled_with_skipped_specs(config, manifest, state, &failed_local_specs),
     };
     if let Err(error) = result {
         errors.push(format!("Components: {error:#}"));
@@ -597,8 +763,18 @@ pub fn full_sync(
     finish_with_issues(&errors)
 }
 
+#[cfg(test)]
 pub fn sync_enabled(config: &AppConfig, manifest: &Manifest, state: &mut State) -> Result<()> {
-    // Retry unfinished cleanup from a profile switch or a previous failed removal.
+    sync_enabled_with_skipped_specs(config, manifest, state, &HashSet::new())
+}
+
+fn sync_enabled_with_skipped_specs(
+    config: &AppConfig,
+    manifest: &Manifest,
+    state: &mut State,
+    already_failed_specs: &HashSet<String>,
+) -> Result<()> {
+    // Retry unfinished cleanup from a profile switch, removed manifest entries, or failed removal.
     let active: HashSet<_> = manifest
         .components_for_profile(state.profile())
         .into_iter()
@@ -606,6 +782,7 @@ pub fn sync_enabled(config: &AppConfig, manifest: &Manifest, state: &mut State) 
         .map(|c| c.name.as_str())
         .collect();
     deploy::preflight_files(manifest, config, state.profile(), &active)?;
+    let orphans = orphaned_component_names(manifest, state);
     let inactive: Vec<_> = manifest
         .components
         .iter()
@@ -616,9 +793,16 @@ pub fn sync_enabled(config: &AppConfig, manifest: &Manifest, state: &mut State) 
     } else {
         retained_packages(manifest, config, &active)?
     };
-    let _sudo = sudo_session(inactive.iter().any(|c| requires_sudo(c)))?;
+    let _sudo = sudo_session(
+        inactive.iter().any(|c| removal_requires_sudo(c, state))
+            || orphans
+                .iter()
+                .any(|name| component_has_privileged_deployed(state, name)),
+    )?;
     let result = remove_components(&inactive, config, state, &retained);
     checkpoint(config, state, result)?;
+    let orphan_result = remove_orphaned_components(&orphans, config, state);
+    checkpoint(config, state, orphan_result)?;
     let selection = ComponentSelection {
         enabled: manifest
             .components
@@ -629,7 +813,7 @@ pub fn sync_enabled(config: &AppConfig, manifest: &Manifest, state: &mut State) 
         disabled: Vec::new(),
         skip_ask: false,
     };
-    apply_changes(config, manifest, state, &selection)
+    apply_changes_with_skipped_specs(config, manifest, state, &selection, already_failed_specs)
 }
 
 /// A profile switch only redeploys still-active components whose effective inputs change.
@@ -662,6 +846,18 @@ pub fn affected(
             .any(|hook| hook.is_scoped() && hook.applies_to(new) && !hook.applies_to(old)))
 }
 
+pub fn newly_visible_components<'a>(
+    manifest: &'a Manifest,
+    old: Profile<'_>,
+    new: Profile<'_>,
+) -> Vec<&'a Component> {
+    manifest
+        .components_for_profile(new)
+        .into_iter()
+        .filter(|c| !c.applies_to(old))
+        .collect()
+}
+
 pub fn change_profile(
     config: &AppConfig,
     manifest: &Manifest,
@@ -677,19 +873,55 @@ pub fn change_profile(
         println!("Profile is already active.");
         return Ok(false);
     }
-    let newly_visible: Vec<_> = manifest
-        .components_for_profile(new)
-        .into_iter()
-        .filter(|c| !c.applies_to(old))
-        .collect();
+    let newly_visible = newly_visible_components(manifest, old, new);
     let selection = if newly_visible.is_empty() {
         None
-    } else {
-        let Some(selection) = menu::show_components_menu(&newly_visible, state)? else {
+    } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let Some(selection) = menu::show_profile_components_menu(&newly_visible, state)? else {
             return Ok(false);
         };
         Some(selection)
+    } else {
+        // Non-interactive CLI profile switches use saved choices or manifest defaults.
+        let mut enabled = Vec::new();
+        let mut disabled = Vec::new();
+        for component in &newly_visible {
+            let is_on = state
+                .components
+                .get(&component.name)
+                .copied()
+                .unwrap_or(component.default);
+            if is_on {
+                enabled.push(component.name.clone());
+            } else {
+                disabled.push(component.name.clone());
+            }
+        }
+        Some(ComponentSelection {
+            enabled,
+            disabled,
+            skip_ask: false,
+        })
     };
+    change_profile_with_selection(config, manifest, state, new, selection)
+}
+
+pub fn change_profile_with_selection(
+    config: &AppConfig,
+    manifest: &Manifest,
+    state: &mut State,
+    new: Profile<'_>,
+    selection: Option<ComponentSelection>,
+) -> Result<bool> {
+    let old_environment = state.active_environment.clone();
+    let old = Profile {
+        environment: old_environment.as_deref(),
+        device: state.active_device,
+    };
+    if old == new {
+        println!("Profile is already active.");
+        return Ok(false);
+    }
     let mut final_names: HashSet<_> = manifest
         .components_for_profile(new)
         .into_iter()
@@ -740,12 +972,13 @@ pub fn change_profile(
     }
     let _sudo = sudo_session(
         !repairs.is_empty()
-            || removals.iter().any(|c| requires_sudo(c))
+            || removals.iter().any(|c| removal_requires_sudo(c, state))
             || updates.iter().any(|(c, newly_active)| {
                 if *newly_active {
-                    requires_sudo(c)
+                    requires_sudo(c, new)
                 } else {
                     deployment_requires_sudo(c, new, true)
+                        || component_has_privileged_deployed(state, &c.name)
                 }
             }),
     )?;
@@ -766,7 +999,7 @@ pub fn change_profile(
         }
     }
     state.save(&config.state_file)?;
-    let mut report = repair_missing_packages(config, &repairs);
+    let mut report = repair_missing_packages(config, &repairs, &HashSet::new());
     let result = remove_components(&removals, config, state, &retained);
     checkpoint(config, state, result)?;
     for (component, newly_active) in updates {
@@ -921,5 +1154,38 @@ mod tests {
         assert!(!root.path().join("dest").exists());
         assert!(!config.state_file.exists());
         assert!(state.components.is_empty());
+    }
+
+    #[test]
+    fn duplicate_selection_entries_only_run_hooks_once() {
+        let (root, config) = fixture();
+        write(config.dotfiles_dir().join("config"), "value");
+        let log = root.path().join("hook-log");
+        let manifest: Manifest = toml::from_str(&format!(
+            r#"
+            [[components]]
+            name = "config"
+            post_deploy = ["printf run >> '{}'"]
+            [[components.files]]
+            src = "config"
+            dest = "{}"
+            "#,
+            log.display(),
+            root.path().join("dest").display()
+        ))
+        .unwrap();
+        let mut state = State::default();
+        apply_changes(
+            &config,
+            &manifest,
+            &mut state,
+            &ComponentSelection {
+                enabled: vec!["config".into(), "config".into()],
+                disabled: vec![],
+                skip_ask: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "run");
     }
 }

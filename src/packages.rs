@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use console::style;
-use dialoguer::Select;
 use walkdir::WalkDir;
 
 static LOCAL_BUILD_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -401,14 +400,11 @@ fn prompt_package_failure(label: &str) -> Result<bool> {
         "Skip failed step and continue other components",
         "Retry interactive installation",
     ];
-    let selection = Select::new()
-        .with_prompt(format!(
-            "Package step failed for '{}'. How to proceed?",
-            label
-        ))
-        .items(choices)
-        .default(0)
-        .interact()?;
+    let selection = crate::menu::select(
+        &format!("Package step failed for '{}'. How to proceed?", label),
+        choices,
+        0,
+    )?;
 
     match selection {
         1 => Ok(true), // Retry
@@ -660,6 +656,10 @@ fn removable_packages(names: &[String]) -> Result<Vec<String>> {
     Ok(removable)
 }
 
+fn bare_package_name(spec: &str) -> &str {
+    spec.split(['<', '>', '=']).next().unwrap_or(spec)
+}
+
 /// Remove only candidates that no installed package still needs. Never cascade,
 /// disable dependency checks, or recursively remove dependencies/orphans.
 pub fn uninstall_package_names(package_names: &[String]) -> Result<()> {
@@ -669,8 +669,9 @@ pub fn uninstall_package_names(package_names: &[String]) -> Result<()> {
     let installed = installed_package_names()?;
     let mut names: Vec<_> = package_names
         .iter()
+        .map(|name| bare_package_name(name))
         .filter(|name| installed.contains(*name))
-        .cloned()
+        .map(str::to_string)
         .collect();
     names.sort();
     names.dedup();
@@ -745,6 +746,14 @@ mod tests {
 
         assert_eq!(names, vec!["shared-theme", "theme-extra"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bare_package_name_strips_version_constraints() {
+        assert_eq!(super::bare_package_name("foo>=1.2"), "foo");
+        assert_eq!(super::bare_package_name("bar=2.0-1"), "bar");
+        assert_eq!(super::bare_package_name("baz<3"), "baz");
+        assert_eq!(super::bare_package_name("plain-pkg"), "plain-pkg");
     }
 }
 
@@ -880,8 +889,9 @@ pub fn missing_specs(specs: &[String], repo: &Path) -> Result<Vec<String>> {
     Ok(missing)
 }
 
-/// Upgrade official packages first; an AUR build failure must not prevent local
-/// recipes/configuration from being processed after a successful repo upgrade.
+/// Upgrade official packages first, then AUR/devel packages, then Flatpaks (if installed).
+/// An AUR or Flatpak failure must not prevent local recipes/configuration from being
+/// processed after a successful repository upgrade.
 pub fn upgrade_system(ignored: &[String]) -> Result<Vec<String>> {
     ensure_paru()?;
     let run = |base: &[&str]| -> Result<bool> {
@@ -899,12 +909,41 @@ pub fn upgrade_system(ignored: &[String]) -> Result<Vec<String>> {
     if !run(&["-Syu", "--repo"])? {
         bail!("Repository upgrade failed; package sync stopped");
     }
+    let mut errors = Vec::new();
     println!("Updating AUR packages…");
     match run(&["-Su", "--aur", "--devel"]) {
-        Ok(true) => Ok(Vec::new()),
-        Ok(false) => Ok(vec!["AUR upgrade failed".into()]),
-        Err(error) => Ok(vec![format!("AUR upgrade: {error:#}")]),
+        Ok(true) => {}
+        Ok(false) => errors.push("AUR upgrade failed".into()),
+        Err(error) => errors.push(format!("AUR upgrade: {error:#}")),
     }
+    if let Err(error) = upgrade_flatpaks() {
+        errors.push(format!("Flatpak upgrade: {error:#}"));
+    }
+    Ok(errors)
+}
+
+fn upgrade_flatpaks() -> Result<()> {
+    let available = Command::new("flatpak")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !available {
+        return Ok(());
+    }
+    println!("Updating Flatpak packages…");
+    let mut command = Command::new("flatpak");
+    command.arg("update");
+    if !std::io::stdin().is_terminal() {
+        command.args(["-y", "--noninteractive"]);
+    }
+    let status = command.status().context("Failed to run flatpak update")?;
+    if !status.success() {
+        bail!("flatpak update exited with {status}");
+    }
+    Ok(())
 }
 
 /// Check one enabled local recipe without replacing an installed accepted variant.

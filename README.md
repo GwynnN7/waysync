@@ -21,7 +21,7 @@ cargo build --release --locked
 sudo install -Dm755 target/release/waysync /usr/local/bin/waysync
 waysync init https://github.com/GwynnN7/dotfiles.git
 waysync check --all
-waysync
+waysync gui
 ```
 
 Or use the installer, optionally passing your dotfiles repository:
@@ -40,7 +40,8 @@ Only use dotfiles repositories you trust: installing packages evaluates their bu
 
 | Command | Behavior |
 | --- | --- |
-| `waysync` | Open the menu using the local checkout. |
+| `waysync` | Global update (`paru` repo + AUR, `flatpak` if installed), check local PKGBUILDs, reconcile components, and deploy dotfiles. |
+| `waysync gui` | Open the interactive menu using the local checkout (alias: `waysync tui`). |
 | `waysync init <url>` | Initialize a managed dotfiles checkout. Local Git paths also work. |
 | `waysync env` | Choose an environment, including `none`. |
 | `waysync env caelestia` | Select a named environment; newly available components may prompt. |
@@ -50,7 +51,7 @@ Only use dotfiles repositories you trust: installing packages evaluates their bu
 | `waysync deploy` | Deploy dotfiles for installed, enabled components and run `post_deploy`. No packages. |
 | `waysync deploy --no-hooks` | Deploy dotfiles only; skip all hooks and package operations. |
 | `waysync deploy fish` | Deploy only the named installed component(s). |
-| `waysync sync` | Upgrade system/AUR packages, check enabled local recipes, reconcile saved choices, and deploy dotfiles. No Git pull. |
+| `waysync sync` | Explicit alias for bare `waysync`: global upgrade, local PKGBUILD checks, reconciliation, and dotfile deployment. No Git pull. |
 | `waysync install fish` | Install packages and files, run setup hooks, and enable the component. |
 | `waysync uninstall fish` | Remove unshared packages and unchanged managed files, then disable the component. |
 | `waysync capture --repo ~/Projects/dotfiles --dry-run` | Preview deployed edits to capture into your authoring checkout. |
@@ -110,7 +111,7 @@ Status and Quit are on the home menu. A short hint beneath the list describes th
 
 **Manage → Apply Selection** and `waysync sync` share the same full-sync path, including system packages installed outside Waysync. Even with an unchanged selection, they upgrade packages, audit package presence, restore missing packages, and retry incomplete setup and cleanup. Use **Deploy Dotfiles** when you want to skip package checks entirely. Updating the repository is always separate. Use `waysync update` followed by `waysync deploy` for the common “get the new configs, then apply them” workflow.
 
-For native repository packages, reinstall uses `paru -S` without `--needed`. For AUR packages it also requests `--rebuild`; `local:` recipes use `paru -Ui --rebuild` in a fresh build directory. Plain package names can resolve to either native or AUR packages. Reinstall is a repair/rebuild operation, not a full system upgrade. Full sync runs `paru -Syu --repo`, then `paru -Su --aur --devel`, with normal package-manager prompts. An official repository upgrade failure stops package sync to avoid continuing after a failed system upgrade. AUR failures are reported at the end while local checks and component reconciliation continue. If packages were manually removed outside Waysync, sync automatically restores the missing specs. Use Uninstall Components / `waysync uninstall` to remove them from management so later syncs leave them removed.
+For native repository packages, reinstall uses `paru -S` without `--needed`. For AUR packages it also requests `--rebuild`; `local:` recipes use `paru -Ui --rebuild` in a fresh build directory. Plain package names can resolve to either native or AUR packages. Reinstall is a repair/rebuild operation, not a full system upgrade. Full sync (`waysync` / `waysync sync`) runs `paru -Syu --repo`, `paru -Su --aur --devel`, and `flatpak update` (when `flatpak` is installed), with normal package-manager prompts. An official repository upgrade failure stops package sync to avoid continuing after a failed system upgrade. AUR and Flatpak failures are reported at the end while local checks and component reconciliation continue. If packages were manually removed outside Waysync, sync automatically restores the missing specs. Use Uninstall Components / `waysync uninstall` to remove them from management so later syncs leave them removed.
 
 Operations run on the normal terminal so logs stay in scrollback. Errors remain visible and you can return to the menu.
 
