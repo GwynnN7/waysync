@@ -255,7 +255,7 @@ impl MenuEntry {
                 MainMenuAction::ManageComponents => "Full upgrade + apply selection",
                 MainMenuAction::InstallSpecific => "Install selected components",
                 MainMenuAction::UninstallSpecific => "Remove selected components",
-                MainMenuAction::ReinstallPackages => "Rebuild packages; run reload hooks",
+                MainMenuAction::ReinstallPackages => "Rebuild packages, redeploy files & hooks",
                 MainMenuAction::DeployDotfiles => "Copy dotfiles; skip packages",
                 MainMenuAction::CaptureChanges => "Copy local edits to your checkout",
                 MainMenuAction::ChangeEnvironment => "Switch desktop environment",
@@ -677,7 +677,7 @@ fn components_menu_loop(
         SelectionMode::ProfileSwitch => "Select New Profile Components",
         SelectionMode::InstallSpecific => "Install Components",
         SelectionMode::UninstallSpecific => "Uninstall Components",
-        SelectionMode::ReinstallPackages => "Reinstall Packages",
+        SelectionMode::ReinstallPackages => "Reinstall Components",
     };
 
     loop {
@@ -772,9 +772,9 @@ fn components_menu_loop(
             }
             SelectionMode::ReinstallPackages => {
                 if cursor == save_idx {
-                    style("🔧 Reinstall Selected Packages").yellow().bold()
+                    style("🔧 Reinstall Selected").yellow().bold()
                 } else {
-                    style("🔧 Reinstall Selected Packages").yellow()
+                    style("🔧 Reinstall Selected").yellow()
                 }
             }
             SelectionMode::UninstallSpecific => {

@@ -579,24 +579,33 @@ fn installed_targets<'a>(
         .collect())
 }
 
-/// Force package reinstall/rebuild and run reload hooks; files and selections are untouched.
+/// Force package reinstall/rebuild, redeploy dotfiles, and run post_deploy/post_reinstall hooks.
 pub fn reinstall_packages(
     config: &AppConfig,
     manifest: &Manifest,
-    state: &State,
+    state: &mut State,
     names: &[String],
 ) -> Result<()> {
-    let components: Vec<_> = installed_targets(manifest, state, names)?
-        .into_iter()
-        .filter(|c| !c.packages.is_empty())
-        .collect();
+    let components = installed_targets(manifest, state, names)?;
     if components.is_empty() {
-        println!("No packages to reinstall for the selected component(s).");
+        println!("No installed components match the reinstall selection.");
         return Ok(());
     }
-    let _sudo = sudo_session(true)?;
+    let selected: HashSet<_> = components.iter().map(|c| c.name.as_str()).collect();
+    deploy::preflight_files(manifest, config, state.profile(), &selected)?;
+    let needs_sudo = components.iter().any(|c| {
+        !c.packages.is_empty()
+            || deployment_requires_sudo(c, state.profile(), true)
+            || component_has_privileged_deployed(state, &c.name)
+            || c.post_reinstall
+                .iter()
+                .filter(|h| h.applies_to(state.profile()))
+                .any(|h| hook_requires_sudo(h.cmd()))
+    });
+    let _sudo = sudo_session(needs_sudo)?;
     let mut errors = Vec::new();
     for component in components {
+        println!("\n  {} {}", style("[~]").yellow(), component.name);
         let failures_before = errors.len();
         for spec in &component.packages {
             if let Err(error) = packages::ensure_paru().and_then(|_| {
@@ -606,17 +615,34 @@ pub fn reinstall_packages(
             }
         }
         if errors.len() == failures_before {
-            let reload = if !component.post_reinstall.is_empty() {
-                &component.post_reinstall
-            } else if component.category.as_deref() == Some("shell") {
-                &component.post_deploy
-            } else {
-                continue;
+            let environment = state.active_environment.clone();
+            let profile = Profile {
+                environment: environment.as_deref(),
+                device: state.active_device,
             };
+            let deploy_result = deploy::redeploy_component_files(component, config, state, profile);
+            if let Err(save_error) = state.save(&config.state_file) {
+                errors.push(format!("{} state save: {save_error:#}", component.name));
+            }
+            if let Err(error) = deploy_result {
+                errors.push(format!("{} files: {error:#}", component.name));
+                continue;
+            }
             if let Err(error) =
-                hooks::run_hooks(reload, "post_reinstall", state.profile(), &config.repo_dir)
+                hooks::run_hooks(&component.post_deploy, "post_deploy", profile, &config.repo_dir)
             {
-                errors.push(format!("{} reload: {error:#}", component.name));
+                errors.push(format!("{} post_deploy: {error:#}", component.name));
+                continue;
+            }
+            if !component.post_reinstall.is_empty() {
+                if let Err(error) = hooks::run_hooks(
+                    &component.post_reinstall,
+                    "post_reinstall",
+                    profile,
+                    &config.repo_dir,
+                ) {
+                    errors.push(format!("{} post_reinstall: {error:#}", component.name));
+                }
             }
         }
     }

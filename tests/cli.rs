@@ -240,7 +240,6 @@ fn package_deployment_and_hook_scopes_are_independent() {
         "install\ndeploy\ndeploy\ndeploy\n"
     );
     let state_path = root.path().join("state/waysync/state.toml");
-    let state_before = fs::read(&state_path).unwrap();
     fs::write(repo.join("dotfiles/settings"), "new source").unwrap();
     invoke(&["reinstall", "config"]);
     let log = fs::read_to_string(calls).unwrap();
@@ -249,13 +248,12 @@ fn package_deployment_and_hook_scopes_are_independent() {
     assert!(log.contains("-Ui --rebuild --noconfirm"));
     assert_eq!(
         fs::read_to_string(root.path().join("config/test/settings")).unwrap(),
-        "original"
+        "new source"
     );
     assert_eq!(
         fs::read_to_string(&hooks).unwrap(),
-        "install\ndeploy\ndeploy\ndeploy\n"
+        "install\ndeploy\ndeploy\ndeploy\ndeploy\n"
     );
-    assert_eq!(fs::read(&state_path).unwrap(), state_before);
     invoke(&["uninstall", "config"]);
     assert!(!root.path().join("config/test/settings").exists());
     let state: toml::Value = fs::read_to_string(&state_path).unwrap().parse().unwrap();
@@ -263,7 +261,7 @@ fn package_deployment_and_hook_scopes_are_independent() {
     assert!(state["installed"].as_array().unwrap().is_empty());
     assert_eq!(
         fs::read_to_string(&hooks).unwrap(),
-        "install\ndeploy\ndeploy\ndeploy\n"
+        "install\ndeploy\ndeploy\ndeploy\ndeploy\n"
     );
 }
 
@@ -1050,15 +1048,16 @@ packages=['local:disabled']
 }
 
 #[test]
-fn reinstall_restarts_shells_and_uses_explicit_hooks_only_after_package_success() {
+fn reinstall_deploys_files_and_runs_post_deploy_and_post_reinstall_only_after_package_success() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("data/waysync/repo");
     let tools = root.path().join("tools");
     fs::create_dir_all(&tools).unwrap();
-    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(repo.join("dotfiles")).unwrap();
     fs::create_dir_all(root.path().join("state/waysync")).unwrap();
     std::os::unix::fs::symlink("/bin/sh", tools.join("sh")).unwrap();
+    fs::write(repo.join("dotfiles/ordinary.conf"), "v1").unwrap();
     for (name, body) in [
         ("sudo", "exit 0".to_string()),
         (
@@ -1093,6 +1092,9 @@ post_reinstall=[{cmd='printf explicit >> events', devices=['desktop']}]
 name='ordinary'
 packages=['other-package']
 post_deploy=['printf ordinary >> events']
+[[components.files]]
+src='ordinary.conf'
+dest='$XDG_CONFIG_HOME/ordinary.conf'
 "#,
     )
     .unwrap();
@@ -1107,7 +1109,6 @@ post_deploy=['printf ordinary >> events']
             .output()
             .unwrap()
     };
-    let state_before = fs::read(root.path().join("state/waysync/state.toml")).unwrap();
     let output = invoke();
     assert!(
         output.status.success(),
@@ -1117,18 +1118,24 @@ post_deploy=['printf ordinary >> events']
     );
     assert_eq!(
         fs::read_to_string(repo.join("events")).unwrap(),
-        "legacyexplicit"
+        "legacydeployexplicitordinary"
     );
     assert_eq!(
-        fs::read(root.path().join("state/waysync/state.toml")).unwrap(),
-        state_before
+        fs::read_to_string(root.path().join("config/ordinary.conf")).unwrap(),
+        "v1"
     );
+    fs::write(repo.join("dotfiles/ordinary.conf"), "v2").unwrap();
     fs::write(root.path().join("fail-packages"), "").unwrap();
     assert!(!invoke().status.success());
     assert_eq!(
         fs::read_to_string(repo.join("events")).unwrap(),
-        "legacyexplicit",
-        "Failed package steps must not restart the shell"
+        "legacydeployexplicitordinary",
+        "Failed package steps must not run hooks"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("config/ordinary.conf")).unwrap(),
+        "v1",
+        "Failed package steps must not deploy dotfiles"
     );
 }
 

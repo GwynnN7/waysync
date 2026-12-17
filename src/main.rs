@@ -65,7 +65,7 @@ enum Commands {
         #[arg(long, requires = "yes")]
         force: bool,
     },
-    /// Force package reinstall/rebuild and run reload hooks; no file or tracking changes
+    /// Force package reinstall/rebuild, redeploy dotfiles, and run post_deploy/post_reinstall hooks
     Reinstall { components: Vec<String> },
     /// Install selected components (packages, files, hooks, and tracking)
     Install {
@@ -174,8 +174,8 @@ fn main() -> Result<()> {
             )
         }
         Some(Commands::Reinstall { components }) => {
-            let (manifest, state) = load(&config)?;
-            engine::reinstall_packages(&config, &manifest, &state, &components)
+            let (manifest, mut state) = load(&config)?;
+            engine::reinstall_packages(&config, &manifest, &mut state, &components)
         }
         Some(Commands::Install { components }) => {
             let (manifest, mut state) = load(&config)?;
@@ -368,11 +368,7 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
                 let installed = visible
                     .iter()
                     .copied()
-                    .filter(|c| {
-                        state.is_installed(&c.name)
-                            && state.is_enabled(&c.name)
-                            && !c.packages.is_empty()
-                    })
+                    .filter(|c| state.is_installed(&c.name) && state.is_enabled(&c.name))
                     .collect::<Vec<_>>();
                 menu::show_reinstall_menu(&installed, &state)?
             }
@@ -389,7 +385,7 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
         if matches!(action, MainMenuAction::ReinstallPackages) {
             if let Some(selection) = selection {
                 menu::with_visible_output(&term, || {
-                    engine::reinstall_packages(config, &manifest, &state, &selection.enabled)
+                    engine::reinstall_packages(config, &manifest, &mut state, &selection.enabled)
                 })?;
             }
             continue;
