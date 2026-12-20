@@ -152,6 +152,7 @@ pub enum MainMenuAction {
     ChangeDevice,
     Check,
     UpdateRepo,
+    PushRepo,
     Status,
     Exit,
 }
@@ -249,7 +250,7 @@ impl MenuEntry {
             Self::Group(_, MenuPage::Components) => "Manage installed components",
             Self::Group(_, MenuPage::Dotfiles) => "Deploy files or capture edits",
             Self::Group(_, MenuPage::Profile) => "Environment and device",
-            Self::Group(_, MenuPage::Repository) => "Pull changes or check config",
+            Self::Group(_, MenuPage::Repository) => "Pull, push, or check config",
             Self::Group(_, MenuPage::Home) | Self::Back => "Return to main menu",
             Self::Action(_, action) => match action {
                 MainMenuAction::ManageComponents => "Full upgrade + apply selection",
@@ -261,6 +262,7 @@ impl MenuEntry {
                 MainMenuAction::ChangeEnvironment => "Switch desktop environment",
                 MainMenuAction::ChangeDevice => "Switch desktop / laptop",
                 MainMenuAction::UpdateRepo => "Pull dotfiles repository only",
+                MainMenuAction::PushRepo => "Commit and push authoring checkout",
                 MainMenuAction::Check => "Validate configuration",
                 MainMenuAction::Status => "Show component status",
                 MainMenuAction::Exit => "Return to terminal",
@@ -285,6 +287,7 @@ impl MenuEntry {
                 MainMenuAction::ChangeEnvironment => "🎨",
                 MainMenuAction::ChangeDevice => "💻",
                 MainMenuAction::UpdateRepo => "🔄",
+                MainMenuAction::PushRepo => "🚀",
                 MainMenuAction::Check => "🔎",
                 MainMenuAction::Status => "📊",
                 MainMenuAction::Exit => "🚪",
@@ -306,9 +309,12 @@ impl MenuEntry {
                 Style::new().magenta()
             }
             Self::Group(_, MenuPage::Repository)
-            | Self::Action(_, MainMenuAction::UpdateRepo | MainMenuAction::ReinstallPackages) => {
-                Style::new().yellow()
-            }
+            | Self::Action(
+                _,
+                MainMenuAction::UpdateRepo
+                    | MainMenuAction::PushRepo
+                    | MainMenuAction::ReinstallPackages,
+            ) => Style::new().yellow(),
             Self::Action(
                 _,
                 MainMenuAction::InstallSpecific | MainMenuAction::Check | MainMenuAction::Status,
@@ -362,6 +368,7 @@ fn page_entries(page: MenuPage, has_environments: bool) -> Vec<MenuEntry> {
         }
         MenuPage::Repository => vec![
             Action("Pull changes", UpdateRepo),
+            Action("Commit & push", PushRepo),
             Action("Check", Check),
             Back,
         ],
@@ -521,8 +528,11 @@ pub fn show_reinstall_menu(
     run_components_menu(components, state, SelectionMode::ReinstallPackages)
 }
 
-pub fn capture_checkout(current: Option<&std::path::Path>) -> Result<Option<std::path::PathBuf>> {
-    render_header(&Term::stdout(), "Capture Local Changes")?;
+fn checkout_prompt(
+    title: &str,
+    current: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>> {
+    render_header(&Term::stdout(), title)?;
     println!("  {}\n", style("Leave empty to cancel and return.").dim());
     normalize_cursor_keys();
     let input = Input::<String>::new()
@@ -541,6 +551,14 @@ pub fn capture_checkout(current: Option<&std::path::Path>) -> Result<Option<std:
     Ok(Some(std::path::PathBuf::from(crate::utils::expand_env(
         trimmed,
     ))))
+}
+
+pub fn capture_checkout(current: Option<&std::path::Path>) -> Result<Option<std::path::PathBuf>> {
+    checkout_prompt("Capture Local Changes", current)
+}
+
+pub fn push_checkout(current: Option<&std::path::Path>) -> Result<Option<std::path::PathBuf>> {
+    checkout_prompt("Commit & Push Authoring Repo", current)
 }
 
 /// Inline prompt for an authoring checkout path without clearing scrollback.

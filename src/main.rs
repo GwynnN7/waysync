@@ -50,7 +50,7 @@ enum Commands {
         /// Component names; omit for all installed components in the active profile
         components: Vec<String>,
     },
-    /// Copy deployed edits from ask=true components into an authoring Git checkout
+    /// Copy deployed edits into an authoring Git checkout
     Capture {
         /// Authoring checkout; remembered for later captures
         #[arg(long)]
@@ -64,6 +64,21 @@ enum Commands {
         /// With --yes, also overwrite checkout files changed since deployment
         #[arg(long, requires = "yes")]
         force: bool,
+    },
+    /// Stage, commit, and push changes in the authoring dotfiles checkout
+    Push {
+        /// Authoring checkout; remembered for later capture and push operations
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Commit message to use when there are uncommitted changes
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Skip interactive push confirmation
+        #[arg(long)]
+        yes: bool,
+        /// Also pull the pushed changes into the managed checkout
+        #[arg(long)]
+        update: bool,
     },
     /// Force package reinstall/rebuild, redeploy dotfiles, and run post_deploy/post_reinstall hooks
     Reinstall { components: Vec<String> },
@@ -172,6 +187,25 @@ fn main() -> Result<()> {
                     force,
                 },
             )
+        }
+        Some(Commands::Push {
+            repo,
+            message,
+            yes,
+            update,
+        }) => {
+            let (_manifest, mut state) = load(&config)?;
+            repo::commit_and_push(
+                &config,
+                &mut state,
+                repo.as_deref(),
+                repo::PushOptions {
+                    message: message.as_deref(),
+                    yes,
+                    update,
+                },
+            )?;
+            Ok(())
         }
         Some(Commands::Reinstall { components }) => {
             let (manifest, mut state) = load(&config)?;
@@ -480,6 +514,22 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
                     println!("Repository updated.");
                     Ok(())
                 })?;
+            }
+            MainMenuAction::PushRepo => {
+                if let Some(checkout) = menu::push_checkout(state.working_repo.as_deref())? {
+                    menu::with_visible_output(&term, || {
+                        let refreshed = repo::commit_and_push(
+                            config,
+                            &mut state,
+                            Some(&checkout),
+                            repo::PushOptions::default(),
+                        )?;
+                        if refreshed {
+                            manifest = Manifest::load(&config.manifest_path())?;
+                        }
+                        Ok(())
+                    })?;
+                }
             }
             MainMenuAction::DeployDotfiles => {
                 if let Some(run_hooks) = menu::confirm_deploy_hooks()? {

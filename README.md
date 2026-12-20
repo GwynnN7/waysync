@@ -57,6 +57,7 @@ Only use dotfiles repositories you trust: installing packages evaluates their bu
 | `waysync capture --repo ~/Projects/dotfiles --dry-run` | Preview deployed edits to capture into your authoring checkout. |
 | `waysync capture --repo ~/Projects/dotfiles` | Review and copy edits; remember the checkout for later captures. |
 | `waysync capture --yes` | Copy nonconflicting edits into the remembered checkout without prompts. |
+| `waysync push` | Review `git status`, commit, and push the remembered authoring checkout (optional `--repo`, `-m`, `--yes`, `--update`). |
 | `waysync reinstall fish` | Force package reinstall/builds, redeploy dotfiles, and run `post_deploy`/`post_reinstall` hooks; omit names for all enabled, installed components. |
 | `waysync update` | Pull with `--ff-only` and validate the manifest. No packages, files, or hooks. |
 | `waysync status` | Show profile, enabled components, and tracked file counts. |
@@ -77,7 +78,7 @@ The home menu shows the active environment/device and four groups:
 | Components | Manage, Install, Uninstall, Reinstall |
 | Dotfiles | Deploy, Capture edits |
 | Profile | Environment, Device |
-| Repository | Pull changes, Check |
+| Repository | Pull changes, Commit & push, Check |
 
 Status and Quit are on the home menu. A short hint beneath the list describes the selected command. `Esc` or Back returns one level; actions return to the same submenu and selection. Long component/category lists scroll to keep the selected row visible. Routine output is brief: capture shows `No changes.` or `Captured 3 files.`; diffs and errors appear when relevant.
 
@@ -107,6 +108,7 @@ Status and Quit are on the home menu. A short hint beneath the list describes th
 | Uninstall components | Remove packages unclaimed by retained components | Remove unchanged tracked files | None | Disable and clear installation tracking |
 | Reinstall | Force reinstall/rebuild | None | `post_reinstall`; shell fallback described below | Unchanged |
 | Update repository | None | None | None | Unchanged; only the Git checkout changes |
+| Commit & push authoring repo | None | None | None | Remembers checkout; commits & pushes authoring repo and can refresh the managed checkout |
 | Capture local changes | None | Copy deployed edits back into the authoring checkout | None | Remember checkout; deployment baselines and choices unchanged |
 
 **Manage → Apply Selection** and `waysync sync` share the same full-sync path, including system packages installed outside Waysync. Even with an unchanged selection, they upgrade packages, audit package presence, restore missing packages, and retry incomplete setup and cleanup. Use **Deploy Dotfiles** when you want to skip package checks entirely. Updating the repository is always separate. Use `waysync update` followed by `waysync deploy` for the common “get the new configs, then apply them” workflow.
