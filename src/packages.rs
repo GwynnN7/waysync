@@ -681,6 +681,37 @@ fn bare_package_name(spec: &str) -> &str {
     spec.split(['<', '>', '=']).next().unwrap_or(spec)
 }
 
+fn git_counterpart(name: &str) -> String {
+    name.strip_suffix("-git")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{name}-git"))
+}
+
+fn resolve_installed_removal_targets(
+    package_names: &[String],
+    installed: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut names: Vec<_> = package_names
+        .iter()
+        .filter_map(|raw| {
+            let bare = bare_package_name(raw);
+            if installed.contains(bare) {
+                return Some(bare.to_string());
+            }
+            if !raw.contains(['<', '>', '=']) {
+                let alternate = git_counterpart(bare);
+                if installed.contains(&alternate) {
+                    return Some(alternate);
+                }
+            }
+            None
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Remove only candidates that no installed package still needs. Never cascade,
 /// disable dependency checks, or recursively remove dependencies/orphans.
 pub fn uninstall_package_names(package_names: &[String]) -> Result<()> {
@@ -688,14 +719,7 @@ pub fn uninstall_package_names(package_names: &[String]) -> Result<()> {
         return Ok(());
     }
     let installed = installed_package_names()?;
-    let mut names: Vec<_> = package_names
-        .iter()
-        .map(|name| bare_package_name(name))
-        .filter(|name| installed.contains(*name))
-        .map(str::to_string)
-        .collect();
-    names.sort();
-    names.dedup();
+    let names = resolve_installed_removal_targets(package_names, &installed);
     if names.is_empty() {
         return Ok(());
     }
@@ -767,6 +791,26 @@ mod tests {
 
         assert_eq!(names, vec!["shared-theme", "theme-extra"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uninstall_resolves_stable_and_git_counterparts() {
+        use std::collections::HashSet;
+        let installed: HashSet<String> = ["astra-atlas", "papirus-folders-git", "pinned"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let targets = super::resolve_installed_removal_targets(
+            &[
+                "astra-atlas-git".into(),
+                "papirus-folders".into(),
+                "pinned>=1.0".into(),
+                "pinned-git>=1.0".into(),
+                "not-installed".into(),
+            ],
+            &installed,
+        );
+        assert_eq!(targets, vec!["astra-atlas", "papirus-folders-git", "pinned"]);
     }
 
     #[test]

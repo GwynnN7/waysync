@@ -601,6 +601,11 @@ pub fn reinstall_packages(
                 .iter()
                 .filter(|h| h.applies_to(state.profile()))
                 .any(|h| hook_requires_sudo(h.cmd()))
+            || (state.pending_install.contains(&c.name)
+                && c.post_install
+                    .iter()
+                    .filter(|h| h.applies_to(state.profile()))
+                    .any(|h| hook_requires_sudo(h.cmd())))
     });
     let _sudo = sudo_session(needs_sudo)?;
     let mut errors = Vec::new();
@@ -628,13 +633,31 @@ pub fn reinstall_packages(
                 errors.push(format!("{} files: {error:#}", component.name));
                 continue;
             }
+            let ran_pending_install = if state.pending_install.contains(&component.name) {
+                if let Err(error) = hooks::run_hooks(
+                    &component.post_install,
+                    "post_install",
+                    profile,
+                    &config.repo_dir,
+                ) {
+                    errors.push(format!("{} post_install: {error:#}", component.name));
+                    continue;
+                }
+                state.pending_install.remove(&component.name);
+                if let Err(save_error) = state.save(&config.state_file) {
+                    errors.push(format!("{} state save: {save_error:#}", component.name));
+                }
+                true
+            } else {
+                false
+            };
             if let Err(error) =
                 hooks::run_hooks(&component.post_deploy, "post_deploy", profile, &config.repo_dir)
             {
                 errors.push(format!("{} post_deploy: {error:#}", component.name));
                 continue;
             }
-            if !component.post_reinstall.is_empty() {
+            if !ran_pending_install && !component.post_reinstall.is_empty() {
                 if let Err(error) = hooks::run_hooks(
                     &component.post_reinstall,
                     "post_reinstall",
