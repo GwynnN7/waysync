@@ -92,6 +92,12 @@ enum Commands {
         #[arg(required = true)]
         components: Vec<String>,
     },
+    /// Review and remove unmanaged explicit packages and/or orphan packages
+    Cleanup {
+        /// Only remove orphan packages without opening the unmanaged package picker
+        #[arg(long)]
+        orphans_only: bool,
+    },
     /// Open the interactive terminal UI
     #[command(alias = "tui")]
     Gui,
@@ -236,6 +242,33 @@ fn main() -> Result<()> {
                     skip_ask: true,
                 },
             )
+        }
+        Some(Commands::Cleanup { orphans_only }) => {
+            if orphans_only {
+                return packages::remove_orphan_packages();
+            }
+            require_terminal()?;
+            let (manifest, state) = load(&config)?;
+            println!("Scanning installed packages...");
+            let unmanaged =
+                packages::unmanaged_explicit_packages(&manifest, &state, &config.repo_dir)?;
+            let orphans = packages::orphan_package_names()?;
+            let term = console::Term::stdout();
+            let choice = {
+                let _screen = menu::ScreenGuard::enter(&term)?;
+                menu::show_cleanup_menu(&unmanaged, orphans.len())?
+            };
+            if let Some(choice) = choice {
+                match choice {
+                    menu::CleanupChoice::Remove { packages, orphans } => {
+                        packages::cleanup_unmanaged_packages(&packages, orphans)?;
+                    }
+                    menu::CleanupChoice::OrphansOnly => {
+                        packages::remove_orphan_packages()?;
+                    }
+                }
+            }
+            Ok(())
         }
         Some(Commands::Sync) | None => {
             let (manifest, mut state) = load(&config)?;
@@ -442,6 +475,33 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
             continue;
         }
         match action {
+            MainMenuAction::CleanupPackages => {
+                menu::render_header(&term, "Cleanup")?;
+                println!("  Scanning installed packages...");
+                let scan = (|| -> Result<_> {
+                    let unmanaged =
+                        packages::unmanaged_explicit_packages(&manifest, &state, &config.repo_dir)?;
+                    let orphans = packages::orphan_package_names()?;
+                    Ok((unmanaged, orphans.len()))
+                })();
+                match scan {
+                    Ok((unmanaged, orphan_count)) => {
+                        if let Some(choice) = menu::show_cleanup_menu(&unmanaged, orphan_count)? {
+                            menu::with_visible_output(&term, || match choice {
+                                menu::CleanupChoice::Remove { packages, orphans } => {
+                                    packages::cleanup_unmanaged_packages(&packages, orphans)
+                                }
+                                menu::CleanupChoice::OrphansOnly => {
+                                    packages::remove_orphan_packages()
+                                }
+                            })?;
+                        }
+                    }
+                    Err(error) => {
+                        menu::with_visible_output(&term, || Err(error))?;
+                    }
+                }
+            }
             MainMenuAction::ChangeEnvironment => {
                 if let Some(environment) =
                     menu::show_environment_menu(&manifest, state.active_environment.as_deref())?

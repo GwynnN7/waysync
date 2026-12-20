@@ -11,6 +11,7 @@ use console::{style, Key, Style, Term};
 use dialoguer::{Confirm, Input};
 
 use crate::manifest::{Component, Manifest};
+use crate::packages::UnmanagedPackage;
 use crate::state::State;
 
 static IN_ALT_SCREEN: AtomicBool = AtomicBool::new(false);
@@ -148,6 +149,7 @@ pub enum MainMenuAction {
     CaptureChanges,
     ReinstallPackages,
     UninstallSpecific,
+    CleanupPackages,
     ChangeEnvironment,
     ChangeDevice,
     Check,
@@ -257,6 +259,7 @@ impl MenuEntry {
                 MainMenuAction::InstallSpecific => "Install selected components",
                 MainMenuAction::UninstallSpecific => "Remove selected components",
                 MainMenuAction::ReinstallPackages => "Rebuild packages, redeploy files & hooks",
+                MainMenuAction::CleanupPackages => "Remove unmanaged packages & orphans",
                 MainMenuAction::DeployDotfiles => "Copy dotfiles; skip packages",
                 MainMenuAction::CaptureChanges => "Copy local edits to your checkout",
                 MainMenuAction::ChangeEnvironment => "Switch desktop environment",
@@ -282,6 +285,7 @@ impl MenuEntry {
                 MainMenuAction::InstallSpecific => "📥",
                 MainMenuAction::UninstallSpecific => "🗑",
                 MainMenuAction::ReinstallPackages => "🔧",
+                MainMenuAction::CleanupPackages => "🧹",
                 MainMenuAction::DeployDotfiles => "📤",
                 MainMenuAction::CaptureChanges => "📸",
                 MainMenuAction::ChangeEnvironment => "🎨",
@@ -319,9 +323,12 @@ impl MenuEntry {
                 _,
                 MainMenuAction::InstallSpecific | MainMenuAction::Check | MainMenuAction::Status,
             ) => Style::new().green(),
-            Self::Action(_, MainMenuAction::UninstallSpecific | MainMenuAction::Exit) => {
-                Style::new().red()
-            }
+            Self::Action(
+                _,
+                MainMenuAction::UninstallSpecific
+                    | MainMenuAction::CleanupPackages
+                    | MainMenuAction::Exit,
+            ) => Style::new().red(),
             Self::Back | Self::Group(_, MenuPage::Home) => Style::new().dim(),
         }
     }
@@ -351,6 +358,7 @@ fn page_entries(page: MenuPage, has_environments: bool) -> Vec<MenuEntry> {
             Action("Install", InstallSpecific),
             Action("Uninstall", UninstallSpecific),
             Action("Reinstall", ReinstallPackages),
+            Action("Cleanup", CleanupPackages),
             Back,
         ],
         MenuPage::Dotfiles => vec![
@@ -1303,6 +1311,272 @@ fn status_lines(manifest: &Manifest, state: &State) -> Vec<String> {
 pub fn show_status(manifest: &Manifest, state: &State) {
     for line in status_lines(manifest, state) {
         println!("{}", line);
+    }
+}
+
+pub enum CleanupChoice {
+    Remove {
+        packages: Vec<String>,
+        orphans: bool,
+    },
+    OrphansOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupSort {
+    Newest,
+    Name,
+}
+
+/// Interactive picker for unmanaged top-level explicit packages and orphan cleanup.
+pub fn show_cleanup_menu(
+    packages: &[UnmanagedPackage],
+    orphan_count: usize,
+) -> Result<Option<CleanupChoice>> {
+    let term = Term::stdout();
+    if packages.is_empty() {
+        render_header(&term, "Cleanup")?;
+        if orphan_count == 0 {
+            println!("  No unmanaged explicit packages or orphans found.");
+            wait_for_enter()?;
+            return Ok(None);
+        }
+        println!(
+            "  No unmanaged explicit packages found ({} orphan{} available).",
+            orphan_count,
+            if orphan_count == 1 { "" } else { "s" }
+        );
+        normalize_cursor_keys();
+        if Confirm::new()
+            .with_prompt(format!("Clean up {orphan_count} orphan package(s)?"))
+            .default(true)
+            .interact()?
+        {
+            return Ok(Some(CleanupChoice::OrphansOnly));
+        }
+        return Ok(None);
+    }
+
+    let picked = {
+        let _raw = enter_raw_mode()?;
+        let _ = term.hide_cursor();
+        let res = cleanup_menu_loop(&term, packages, orphan_count);
+        let _ = term.show_cursor();
+        res
+    }?;
+
+    let Some(selected) = picked else {
+        return Ok(None);
+    };
+
+    term.clear_screen()?;
+    if selected.is_empty() {
+        if orphan_count == 0 {
+            return Ok(None);
+        }
+        println!(
+            "  No unmanaged packages selected ({} orphan{} available).",
+            orphan_count,
+            if orphan_count == 1 { "" } else { "s" }
+        );
+        normalize_cursor_keys();
+        if Confirm::new()
+            .with_prompt(format!("Clean up {orphan_count} orphan package(s)?"))
+            .default(true)
+            .interact()?
+        {
+            return Ok(Some(CleanupChoice::OrphansOnly));
+        }
+        return Ok(None);
+    }
+
+    println!(
+        "  Remove {} unmanaged package(s): {}",
+        selected.len(),
+        selected.join(", ")
+    );
+    println!("  Orphan cleanup (pacman -Qdtq) will run afterwards.");
+    normalize_cursor_keys();
+    if Confirm::new()
+        .with_prompt("Proceed with removal and orphan cleanup?")
+        .default(false)
+        .interact()?
+    {
+        Ok(Some(CleanupChoice::Remove {
+            packages: selected,
+            orphans: true,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn cleanup_menu_loop(
+    term: &Term,
+    packages: &[UnmanagedPackage],
+    orphan_count: usize,
+) -> Result<Option<Vec<String>>> {
+    let mut selected_set: HashSet<String> = HashSet::new();
+    let mut cursor = 0usize;
+    let mut query = String::new();
+    let mut sort = CleanupSort::Newest;
+    let mut hide_system = false;
+
+    loop {
+        let query_lower = query.to_lowercase();
+        let mut visible: Vec<&UnmanagedPackage> = packages
+            .iter()
+            .filter(|pkg| !hide_system || !pkg.system_core)
+            .filter(|pkg| {
+                query_lower.is_empty()
+                    || pkg.name.to_lowercase().contains(&query_lower)
+                    || pkg.description.to_lowercase().contains(&query_lower)
+            })
+            .collect();
+
+        match sort {
+            CleanupSort::Newest => visible.sort_by(|a, b| {
+                b.install_sort_key
+                    .cmp(&a.install_sort_key)
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
+            CleanupSort::Name => visible.sort_by(|a, b| a.name.cmp(&b.name)),
+        }
+
+        let total_rows = visible.len();
+        cursor = cursor.min(total_rows.saturating_sub(1));
+        render_header(term, "Cleanup Unmanaged Packages")?;
+        let range = visible_range(total_rows, cursor, term.size().0, 11);
+
+        let sort_label = match sort {
+            CleanupSort::Newest => "newest",
+            CleanupSort::Name => "name",
+        };
+        let system_label = if hide_system { "hidden" } else { "shown" };
+        println!(
+            "  {} packages  •  Selected: {}  •  Orphans: {}  •  Sort: {}  •  System: {}  •  Filter: {}\n",
+            total_rows,
+            style(selected_set.len()).red().bold(),
+            orphan_count,
+            sort_label,
+            system_label,
+            if query.is_empty() { "all" } else { &query }
+        );
+
+        for (i, pkg) in visible.iter().enumerate().take(range.end).skip(range.start) {
+            let is_focused = i == cursor;
+            let is_checked = selected_set.contains(&pkg.name);
+
+            let pointer = if is_focused {
+                style("❯").cyan().bold()
+            } else {
+                style(" ").dim()
+            };
+            let checkbox = if is_checked {
+                style("[✗]").red().bold()
+            } else {
+                style("[ ]").dim()
+            };
+            let name_styled = if is_focused {
+                style(format!("{:<28}", pkg.name)).cyan().bold()
+            } else if pkg.system_core {
+                style(format!("{:<28}", pkg.name)).dim()
+            } else {
+                style(format!("{:<28}", pkg.name))
+            };
+            let aur_tag = if pkg.foreign {
+                format!(" {}", style("[AUR]").yellow())
+            } else {
+                String::new()
+            };
+            let sys_tag = if pkg.system_core {
+                format!(" {}", style("[system]").dim())
+            } else {
+                String::new()
+            };
+            let date_meta = if pkg.install_date.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", style(&pkg.install_date).dim())
+            };
+            let size_meta = if pkg.size.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", style(&pkg.size).dim())
+            };
+
+            println!(
+                "  {} {} {}{}{}{}{}",
+                pointer, checkbox, name_styled, date_meta, size_meta, aur_tag, sys_tag
+            );
+        }
+
+        if let Some(focused) = visible.get(cursor) {
+            if !focused.description.is_empty() {
+                println!(
+                    "\n  {} {}",
+                    style("›").dim(),
+                    style(&focused.description).dim()
+                );
+            }
+        }
+
+        println!(
+            "\n  {}",
+            style("Space: Select  •  /: Filter  •  s: Sort  •  h: Hide system  •  Enter: Apply  •  Esc: Cancel")
+                .dim()
+        );
+
+        match read_key(term)? {
+            Key::ArrowUp | Key::Char('k') if total_rows > 0 => {
+                cursor = if cursor == 0 {
+                    total_rows - 1
+                } else {
+                    cursor - 1
+                };
+            }
+            Key::ArrowDown | Key::Char('j') if total_rows > 0 => {
+                cursor = (cursor + 1) % total_rows;
+            }
+            Key::Char(' ') => {
+                if let Some(pkg) = visible.get(cursor) {
+                    if !selected_set.remove(&pkg.name) {
+                        selected_set.insert(pkg.name.clone());
+                    }
+                }
+            }
+            Key::Char('s') => {
+                sort = match sort {
+                    CleanupSort::Newest => CleanupSort::Name,
+                    CleanupSort::Name => CleanupSort::Newest,
+                };
+            }
+            Key::Char('h') => {
+                hide_system = !hide_system;
+                cursor = 0;
+            }
+            Key::Char('/') => {
+                query = with_cooked_mode(|| -> Result<String> {
+                    let _ = term.show_cursor();
+                    normalize_cursor_keys();
+                    let next = Input::<String>::new()
+                        .with_prompt("Filter")
+                        .allow_empty(true)
+                        .with_initial_text(&query)
+                        .interact_text()?;
+                    let _ = term.hide_cursor();
+                    Ok(next)
+                })?;
+                cursor = 0;
+            }
+            Key::Enter => {
+                let mut chosen: Vec<String> = selected_set.into_iter().collect();
+                chosen.sort();
+                return Ok(Some(chosen));
+            }
+            Key::Escape | Key::Char('q') => return Ok(None),
+            _ => {}
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::IsTerminal;
@@ -8,7 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use console::style;
+use dialoguer::Confirm;
 use walkdir::WalkDir;
+
+use crate::manifest::Manifest;
+use crate::state::State;
 
 static LOCAL_BUILD_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1027,4 +1032,334 @@ pub fn update_local_package(spec: &str, repo: &Path) -> Result<()> {
         }
     }
     install_packages(&[spec.to_string()], repo, true)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnmanagedPackage {
+    pub name: String,
+    pub version: String,
+    pub size: String,
+    pub install_sort_key: i64,
+    pub install_date: String,
+    pub description: String,
+    pub foreign: bool,
+    pub system_core: bool,
+}
+
+fn query_pacman_list(args: &[&str], empty_exit_ok: bool) -> Result<Vec<String>> {
+    let output = Command::new("pacman")
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .with_context(|| format!("Failed to run pacman {}", args.join(" ")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if empty_exit_ok && output.stdout.is_empty() && stderr.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        bail!(
+            "pacman {} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)
+        .context("Invalid pacman output")?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Return currently orphaned packages (`pacman -Qdtq`).
+pub fn orphan_package_names() -> Result<Vec<String>> {
+    query_pacman_list(&["-Qdtq"], true)
+}
+
+fn is_system_core_package(name: &str) -> bool {
+    matches!(
+        name,
+        "base"
+            | "base-devel"
+            | "linux"
+            | "linux-lts"
+            | "linux-zen"
+            | "linux-hardened"
+            | "linux-firmware"
+            | "amd-ucode"
+            | "intel-ucode"
+            | "paru"
+            | "paru-bin"
+            | "yay"
+            | "yay-bin"
+            | "pacman"
+            | "sudo"
+            | "grub"
+            | "refind"
+            | "efibootmgr"
+            | "efitools"
+            | "sbctl"
+            | "btrfs-progs"
+            | "dosfstools"
+            | "e2fsprogs"
+            | "exfatprogs"
+            | "f2fs-tools"
+            | "jfsutils"
+            | "ntfs-3g"
+            | "xfsprogs"
+            | "lvm2"
+            | "cryptsetup"
+            | "networkmanager"
+            | "iwd"
+            | "openssh"
+            | "archlinux-keyring"
+    ) || name.starts_with("linux-")
+        || name.starts_with("cachyos-")
+        || name.starts_with("limine")
+        || name.starts_with("mkinitcpio")
+        || name.starts_with("systemd")
+        || name.ends_with("-firmware")
+        || name.ends_with("-ucode")
+}
+
+fn month_number(abbrev: &str) -> Option<u32> {
+    match abbrev {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Parse `LC_ALL=C` pacman Install Date (e.g. `Thu Dec 10 21:28:12 2026`)
+/// into a sortable integer `YYYYMMDDHHMMSS` and display date `YYYY-MM-DD`.
+fn parse_install_date(raw: &str) -> (i64, String) {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() >= 5 {
+        // ctime format: Wday Mon DD HH:MM:SS YYYY
+        if let (Some(month), Ok(day), Ok(year)) = (
+            month_number(parts[1]),
+            parts[2].parse::<u32>(),
+            parts[4].parse::<i64>(),
+        ) {
+            let hms: Vec<u32> = parts[3]
+                .split(':')
+                .filter_map(|t| t.parse::<u32>().ok())
+                .collect();
+            let (hour, min, sec) = if hms.len() == 3 {
+                (hms[0], hms[1], hms[2])
+            } else {
+                (0, 0, 0)
+            };
+            let sort_key = year * 10_000_000_000
+                + i64::from(month) * 100_000_000
+                + i64::from(day) * 1_000_000
+                + i64::from(hour) * 10_000
+                + i64::from(min) * 100
+                + i64::from(sec);
+            return (sort_key, format!("{year:04}-{month:02}-{day:02}"));
+        }
+    }
+    (0, String::new())
+}
+
+fn parse_pacman_qi_blocks(stdout: &str, foreign: &HashSet<String>) -> Vec<UnmanagedPackage> {
+    let mut packages = Vec::new();
+    let mut current: HashMap<String, String> = HashMap::new();
+
+    let flush = |fields: &mut HashMap<String, String>, out: &mut Vec<UnmanagedPackage>| {
+        if let Some(name) = fields.remove("Name") {
+            let (install_sort_key, install_date) = fields
+                .get("Install Date")
+                .map(|raw| parse_install_date(raw))
+                .unwrap_or((0, String::new()));
+            let is_foreign = foreign.contains(&name);
+            let is_core = is_system_core_package(&name);
+            out.push(UnmanagedPackage {
+                name,
+                version: fields.remove("Version").unwrap_or_default(),
+                size: fields.remove("Installed Size").unwrap_or_default(),
+                install_sort_key,
+                install_date,
+                description: fields.remove("Description").unwrap_or_default(),
+                foreign: is_foreign,
+                system_core: is_core,
+            });
+        }
+        fields.clear();
+    };
+
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            flush(&mut current, &mut packages);
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim();
+            if !key.is_empty() && !line.starts_with(' ') {
+                current.insert(key.to_string(), value.trim().to_string());
+            }
+        }
+    }
+    flush(&mut current, &mut packages);
+    packages
+}
+
+/// Return top-level explicitly installed packages (`pacman -Qettq`) that are not
+/// declared by any currently installed Waysync component, sorted newest first.
+pub fn unmanaged_explicit_packages(
+    manifest: &Manifest,
+    state: &State,
+    repo_path: &Path,
+) -> Result<Vec<UnmanagedPackage>> {
+    let mut managed = HashSet::new();
+    for component in &manifest.components {
+        if !state.is_installed(&component.name) {
+            continue;
+        }
+        for spec in &component.packages {
+            if let Ok(resolved) = names_for_package_audit(spec, repo_path) {
+                for raw in resolved {
+                    let bare = bare_package_name(&raw);
+                    managed.insert(bare.to_string());
+                    if !raw.contains(['<', '>', '=']) {
+                        managed.insert(git_counterpart(bare));
+                    }
+                }
+            }
+        }
+    }
+
+    let explicit_leaves = query_pacman_list(&["-Qettq"], true)?;
+    let candidates: Vec<String> = explicit_leaves
+        .into_iter()
+        .filter(|name| !managed.contains(name))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let foreign: HashSet<String> = query_pacman_list(&["-Qmq"], true)?.into_iter().collect();
+
+    let output = Command::new("pacman")
+        .args(["-Qi", "--"])
+        .args(&candidates)
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .context("Failed to inspect unmanaged packages with pacman -Qi")?;
+    if !output.status.success() {
+        bail!(
+            "Could not inspect unmanaged packages: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let mut packages =
+        parse_pacman_qi_blocks(&String::from_utf8_lossy(&output.stdout), &foreign);
+    packages.sort_by(|a, b| {
+        b.install_sort_key
+            .cmp(&a.install_sort_key)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(packages)
+}
+
+/// Prompt and remove currently orphaned packages (`pacman -Qdtq` → `sudo pacman -Rns`).
+pub fn remove_orphan_packages() -> Result<()> {
+    let orphans = orphan_package_names()?;
+    if orphans.is_empty() {
+        println!("  No orphan packages found.");
+        return Ok(());
+    }
+    println!(
+        "  Orphan packages ({}): {}",
+        orphans.len(),
+        orphans.join(", ")
+    );
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        crate::menu::normalize_cursor_keys();
+        if !Confirm::new()
+            .with_prompt(format!("Remove {} orphan package(s)?", orphans.len()))
+            .default(true)
+            .interact()?
+        {
+            println!("  Skipping orphan cleanup.");
+            return Ok(());
+        }
+    }
+    let mut automatic = vec![
+        "pacman".to_string(),
+        "-Rns".to_string(),
+        "--noconfirm".to_string(),
+        "--".to_string(),
+    ];
+    automatic.extend(orphans.clone());
+    let mut interactive = vec!["pacman".to_string(), "-Rns".to_string(), "--".to_string()];
+    interactive.extend(orphans);
+    run_with_interactive_fallback(
+        "orphan package cleanup",
+        "sudo",
+        &automatic,
+        &interactive,
+        None,
+    )
+}
+
+/// Remove user-selected unmanaged packages (dependency-safe), then optionally clean orphans.
+pub fn cleanup_unmanaged_packages(selected: &[String], clean_orphans: bool) -> Result<()> {
+    if !selected.is_empty() {
+        uninstall_package_names(selected)?;
+    }
+    if clean_orphans {
+        remove_orphan_packages()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn parses_pacman_qi_blocks_and_install_dates() {
+        let sample = "\
+Name            : brave-origin-bin
+Version         : 1.80.1-1
+Description     : Web browser
+Installed Size  : 320.50 MiB
+Install Date    : Sat Dec 19 20:53:12 2026
+
+Name            : base
+Version         : 3-2
+Description     : Minimal package set
+Installed Size  : 0.00 B
+Install Date    : Thu Dec 10 08:00:00 2026
+";
+        let foreign: HashSet<String> = ["brave-origin-bin".into()].into_iter().collect();
+        let mut pkgs = parse_pacman_qi_blocks(sample, &foreign);
+        pkgs.sort_by_key(|a| std::cmp::Reverse(a.install_sort_key));
+
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].name, "brave-origin-bin");
+        assert_eq!(pkgs[0].install_date, "2026-12-19");
+        assert!(pkgs[0].foreign);
+        assert!(!pkgs[0].system_core);
+
+        assert_eq!(pkgs[1].name, "base");
+        assert_eq!(pkgs[1].install_date, "2026-12-10");
+        assert!(!pkgs[1].foreign);
+        assert!(pkgs[1].system_core);
+        assert!(pkgs[0].install_sort_key > pkgs[1].install_sort_key);
+    }
 }

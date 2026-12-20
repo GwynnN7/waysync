@@ -54,6 +54,7 @@ Only use dotfiles repositories you trust: installing packages evaluates their bu
 | `waysync sync` | Explicit alias for bare `waysync`: global upgrade, local PKGBUILD checks, reconciliation, and dotfile deployment. No Git pull. |
 | `waysync install fish` | Install packages and files, run setup hooks, and enable the component. |
 | `waysync uninstall fish` | Remove unshared packages and unchanged managed files, then disable the component. |
+| `waysync cleanup` | Review top-level explicitly installed packages not managed by Waysync, remove selected ones, and clean up orphans (`--orphans-only` skips the picker). |
 | `waysync capture --repo ~/Projects/dotfiles --dry-run` | Preview deployed edits to capture into your authoring checkout. |
 | `waysync capture --repo ~/Projects/dotfiles` | Review and copy edits; remember the checkout for later captures. |
 | `waysync capture --yes` | Copy nonconflicting edits into the remembered checkout without prompts. |
@@ -75,7 +76,7 @@ The home menu shows the active environment/device and four groups:
 
 | Menu | Actions |
 | --- | --- |
-| Components | Manage, Install, Uninstall, Reinstall |
+| Components | Manage, Install, Uninstall, Reinstall, Cleanup |
 | Dotfiles | Deploy, Capture edits |
 | Profile | Environment, Device |
 | Repository | Pull changes, Commit & push, Check |
@@ -106,6 +107,7 @@ Status and Quit are on the home menu. A short hint beneath the list describes th
 | Manage → Apply Selection / `sync` | Upgrade system/AUR and enabled local recipes; install new components, restore missing packages, remove deselected ones | Selected components | `post_install` for new installs, then `post_deploy` | Updated to reflect applied selection |
 | Install components | Install missing packages | Selected components | New-install setup, then deployment hooks | Enable and record installation |
 | Uninstall components | Remove packages unclaimed by retained components | Remove unchanged tracked files | None | Disable and clear installation tracking |
+| Cleanup | Remove selected unmanaged explicit packages (`-R --unneeded`) and orphans (`-Rns`) | None | None | Unchanged |
 | Reinstall | Force reinstall/rebuild | None | `post_reinstall`; shell fallback described below | Unchanged |
 | Update repository | None | None | None | Unchanged; only the Git checkout changes |
 | Commit & push authoring repo | None | None | None | Remembers checkout; commits & pushes authoring repo and can refresh the managed checkout |
