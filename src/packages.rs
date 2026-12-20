@@ -70,7 +70,28 @@ impl Drop for LocalPackageBuildDir {
     }
 }
 
+fn build_temp_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("WAYSYNC_BUILD_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cache).join("waysync").join("builds");
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        return cache.join("waysync").join("builds");
+    }
+    std::env::temp_dir()
+}
+
 fn create_temp_build_dir() -> Result<PathBuf> {
+    let root = build_temp_root();
+    fs::create_dir_all(&root).with_context(|| {
+        format!(
+            "Could not create package build root directory {}",
+            root.display()
+        )
+    })?;
+
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -78,7 +99,7 @@ fn create_temp_build_dir() -> Result<PathBuf> {
 
     for _ in 0..32 {
         let sequence = LOCAL_BUILD_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = root.join(format!(
             "waysync-package-build-{}-{}-{}",
             std::process::id(),
             timestamp,
