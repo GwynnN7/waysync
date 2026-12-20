@@ -184,7 +184,7 @@ pub fn redeploy_component_files(
                 true
             }
             FileSource::Local(source) => {
-                let outcome = deploy_single_file(&source, &file.dest, file.entry, state)?;
+                let outcome = deploy_single_file(&source, &file.dest, file.entry, config, state)?;
                 if outcome == FileDeployment::Written {
                     let relative = source.strip_prefix(&config.repo_dir)?;
                     state
@@ -216,33 +216,45 @@ fn deploy_single_file(
     src: &Path,
     dest: &Path,
     entry: &FileEntry,
+    config: &AppConfig,
     state: &mut State,
 ) -> Result<FileDeployment> {
-    deploy_single_file_with_choice(src, dest, entry, state, || {
-        if !std::io::stdin().is_terminal() {
-            bail!(
-                "File conflict at {} cannot be resolved without an interactive terminal",
-                dest.display()
-            );
-        }
-        crate::menu::select(
-            "Resolve file conflict",
-            &[
-                "Keep local version",
-                "Overwrite with incoming version",
-                "Keep local, save incoming as .new",
-            ],
-            0,
-        )
-    })
+    deploy_single_file_with_choice(
+        src,
+        dest,
+        entry,
+        config,
+        state,
+        || {
+            if !std::io::stdin().is_terminal() {
+                bail!(
+                    "File conflict at {} cannot be resolved without an interactive terminal",
+                    dest.display()
+                );
+            }
+            crate::menu::select(
+                "Resolve file conflict",
+                &[
+                    "Keep local version",
+                    "Overwrite with incoming version",
+                    "Keep local, save incoming as .new",
+                    "Keep local and update authoring repo",
+                ],
+                0,
+            )
+        },
+        crate::menu::prompt_authoring_checkout,
+    )
 }
 
 fn deploy_single_file_with_choice(
     src: &Path,
     dest: &Path,
     entry: &FileEntry,
+    config: &AppConfig,
     state: &mut State,
     choice: impl FnOnce() -> Result<usize>,
+    prompt_checkout: impl FnOnce() -> Result<Option<PathBuf>>,
 ) -> Result<FileDeployment> {
     let incoming = std::fs::read(src)?;
     let incoming_hash = hash_contents(&incoming);
@@ -282,6 +294,32 @@ fn deploy_single_file_with_choice(
                         bail!("Refusing to overwrite existing {}", new_path.display());
                     }
                     copy_file(src, &new_path, entry.sudo)?;
+                } else if selection == 3 {
+                    let checkout = match state.working_repo.clone() {
+                        Some(path) => Some(path),
+                        None => prompt_checkout()?,
+                    };
+                    if let Some(checkout) = checkout {
+                        let relative = src.strip_prefix(&config.repo_dir)?;
+                        let root =
+                            crate::capture::write_local_to_checkout(&checkout, relative, &local)?;
+                        state.working_repo = Some(root.clone());
+                        println!(
+                            "  {} {}",
+                            style("Updated authoring repo:").green(),
+                            root.join(relative).display()
+                        );
+                        if config
+                            .repo_dir
+                            .canonicalize()
+                            .is_ok_and(|managed| managed == root)
+                        {
+                            state.hashes.insert(key, local_hash);
+                            return Ok(FileDeployment::Written);
+                        }
+                    } else {
+                        println!("  Cancelled updating authoring repo; keeping local version.");
+                    }
                 }
                 // Preserve the old baseline if managed; a kept pre-existing file is unowned.
                 return Ok(
@@ -522,8 +560,16 @@ mod conflict_tests {
         for choice in [0, 2] {
             let mut state = State::default();
             assert_eq!(
-                deploy_single_file_with_choice(&source, &dest, &entry, &mut state, || Ok(choice))
-                    .unwrap(),
+                deploy_single_file_with_choice(
+                    &source,
+                    &dest,
+                    &entry,
+                    &config,
+                    &mut state,
+                    || Ok(choice),
+                    || Ok(None),
+                )
+                .unwrap(),
                 FileDeployment::KeptUnmanaged
             );
             assert!(state.hashes.is_empty());
@@ -546,16 +592,174 @@ mod conflict_tests {
         let entry: FileEntry =
             toml::from_str(&format!("src='script'\ndest='{}'", dest.display())).unwrap();
         let mut state = State::default();
-        deploy_single_file_with_choice(&source, &dest, &entry, &mut state, || Ok(1)).unwrap();
+        deploy_single_file_with_choice(
+            &source,
+            &dest,
+            &entry,
+            &config,
+            &mut state,
+            || Ok(1),
+            || Ok(None),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
             0o644
         );
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
-        deploy_single_file_with_choice(&source, &dest, &entry, &mut state, || Ok(1)).unwrap();
+        deploy_single_file_with_choice(
+            &source,
+            &dest,
+            &entry,
+            &config,
+            &mut state,
+            || Ok(1),
+            || Ok(None),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    #[test]
+    fn keep_local_and_update_copies_to_authoring_repo_and_preserves_baseline() {
+        let (root, config) = fixture();
+        let authoring = root.path().join("authoring");
+        std::fs::create_dir_all(authoring.join("dotfiles")).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&authoring)
+            .status()
+            .unwrap()
+            .success());
+
+        let managed_src = config.dotfiles_dir().join("config");
+        let authoring_src = authoring.join("dotfiles/config");
+        let dest = root.path().join("dest");
+        write(&managed_src, "v1");
+        write(&authoring_src, "v1");
+
+        let entry: FileEntry =
+            toml::from_str(&format!("src='config'\ndest='{}'", dest.display())).unwrap();
+        let mut state = State::default();
+        deploy_single_file_with_choice(
+            &managed_src,
+            &dest,
+            &entry,
+            &config,
+            &mut state,
+            || Ok(1),
+            || Ok(None),
+        )
+        .unwrap();
+        state
+            .deployed
+            .insert("test".into(), vec![dest.to_string_lossy().into_owned()]);
+        let old_baseline = state.hashes[dest.to_str().unwrap()].clone();
+
+        // Simulate a local edit and a conflict on the next deploy.
+        write(&dest, "local edit");
+        write(&managed_src, "v2");
+        let outcome = deploy_single_file_with_choice(
+            &managed_src,
+            &dest,
+            &entry,
+            &config,
+            &mut state,
+            || Ok(3),
+            || Ok(Some(authoring.clone())),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, FileDeployment::KeptManaged);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "local edit");
+        assert_eq!(
+            std::fs::read_to_string(&authoring_src).unwrap(),
+            "local edit"
+        );
+        assert_eq!(state.working_repo, Some(authoring.canonicalize().unwrap()));
+        // Baseline stays unchanged so the stale managed checkout cannot silently overwrite.
+        assert_eq!(state.hashes[dest.to_str().unwrap()], old_baseline);
+    }
+
+    #[test]
+    fn keep_local_and_update_same_repo_updates_baseline() {
+        let (root, config) = fixture();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&config.repo_dir)
+            .status()
+            .unwrap()
+            .success());
+
+        let src = config.dotfiles_dir().join("config");
+        let dest = root.path().join("dest");
+        write(&src, "v1");
+
+        let entry: FileEntry =
+            toml::from_str(&format!("src='config'\ndest='{}'", dest.display())).unwrap();
+        let mut state = State {
+            working_repo: Some(config.repo_dir.clone()),
+            ..Default::default()
+        };
+        deploy_single_file_with_choice(
+            &src,
+            &dest,
+            &entry,
+            &config,
+            &mut state,
+            || Ok(1),
+            || Ok(None),
+        )
+        .unwrap();
+
+        write(&dest, "local edit");
+        let outcome = deploy_single_file_with_choice(
+            &src,
+            &dest,
+            &entry,
+            &config,
+            &mut state,
+            || Ok(3),
+            || Ok(None),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, FileDeployment::Written);
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "local edit");
+        assert_eq!(
+            state.hashes[dest.to_str().unwrap()],
+            hash_contents(b"local edit")
+        );
+    }
+
+    #[test]
+    fn keep_local_and_update_cancelled_prompt_keeps_local_safely() {
+        let (root, config) = fixture();
+        let src = config.dotfiles_dir().join("config");
+        let dest = root.path().join("dest");
+        write(&src, "incoming");
+        write(&dest, "mine");
+
+        let entry: FileEntry =
+            toml::from_str(&format!("src='config'\ndest='{}'", dest.display())).unwrap();
+        let mut state = State::default();
+        let outcome = deploy_single_file_with_choice(
+            &src,
+            &dest,
+            &entry,
+            &config,
+            &mut state,
+            || Ok(3),
+            || Ok(None),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, FileDeployment::KeptUnmanaged);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "incoming");
+        assert!(state.working_repo.is_none());
     }
 }

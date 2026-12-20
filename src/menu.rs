@@ -543,6 +543,22 @@ pub fn capture_checkout(current: Option<&std::path::Path>) -> Result<Option<std:
     ))))
 }
 
+/// Inline prompt for an authoring checkout path without clearing scrollback.
+pub fn prompt_authoring_checkout() -> Result<Option<std::path::PathBuf>> {
+    normalize_cursor_keys();
+    let input = Input::<String>::new()
+        .with_prompt("Authoring dotfiles checkout (leave empty to cancel)")
+        .allow_empty(true)
+        .interact_text()?;
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(std::path::PathBuf::from(crate::utils::expand_env(
+        trimmed,
+    ))))
+}
+
 pub fn confirm_deploy_hooks() -> Result<Option<bool>> {
     render_header(&Term::stdout(), "Deploy Dotfiles")?;
     match select(

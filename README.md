@@ -5,7 +5,7 @@ Waysync manages dotfiles and packages on Arch-based Linux systems. Choose the co
 - Merge shared, environment, device, and device-plus-environment files.
 - Install native, AUR (`aur:`), and local `PKGBUILD` (`local:`) packages.
 - Review local file conflicts with a colored diff before overwriting them.
-- Capture edits from deployed `ask = true` components back into your authoring checkout.
+- Capture edits from deployed components back into your authoring checkout.
 - Restore manually removed managed packages on the next sync.
 - Check a repository without installing packages, running hooks, or changing files.
 - Use a keyboard-driven terminal UI or explicit CLI commands.
@@ -120,7 +120,7 @@ Operations run on the normal terminal so logs stay in scrollback. Errors remain 
 Your managed checkout and your working Git checkout can be separate. For example, Waysync can deploy from `~/.local/share/waysync/repo` while you commit from `~/Projects/dotfiles`:
 
 ```bash
-# Preview all tracked deployed file edits in components with ask = true:
+# Preview all tracked deployed file edits across active components:
 waysync capture --repo ~/Projects/dotfiles --dry-run
 # Review each diff and copy the edits you approve:
 waysync capture --repo ~/Projects/dotfiles
@@ -130,7 +130,7 @@ waysync capture
 waysync capture --yes
 ```
 
-The TUI has **Capture Local Changes** with an authoring-checkout prompt. Capture uses the **component's** `ask = true`, not the file's `check` flag. It handles single files and individual files from merged directories. Each file returns to its original repository-relative source: shared edits go to `dotfiles/`, environment edits to `overrides/`, and device edits to their device layer. It never flattens an override into a shared file. Older deployments without recorded source paths use the current manifest mapping; uncertain or changed mappings are reported and skipped.
+The TUI has **Capture Local Changes** with an authoring-checkout prompt. Capture scans all deployed components matching the active profile (regardless of `ask` or `check`). It handles single files and individual files from merged directories. Each file returns to its original repository-relative source: shared edits go to `dotfiles/`, environment edits to `overrides/`, and device edits to their device layer. It never flattens an override into a shared file. Older deployments without recorded source paths use the current manifest mapping; uncertain or changed mappings are reported and skipped.
 
 Capture compares the deployed contents and authoring contents against the last deployment hash. It skips unchanged deployed files and edits already present in the checkout. If both versions changed, interactive mode asks before replacing the checkout file; `--yes` skips such conflicts. Use `--yes --force` only when you explicitly want the deployed edit to replace conflicting checkout edits. Skipped paths produce a nonzero exit status with diagnostics; successfully copied files remain copied.
 
@@ -178,7 +178,7 @@ Installed providers satisfy requirements through pacman's dependency checks. For
 
 A failed package build/install is reported and skipped so the remaining packages/components can run. Interactive failure choices default to Skip, with Retry available. Noninteractive failures are recorded without waiting for input. A failed component is not recorded as successfully installed; its selection remains enabled for a later sync retry. For an already managed component with a failed missing-package repair, its files and hooks are deferred until the repair succeeds. The final summary lists failures and exits nonzero after remaining work has completed. Package database/query errors and invalid configuration still stop before making unsafe assumptions.
 
-Restoration does not rerun `post_install` for an already managed component. Its normal deployment phase still runs `post_deploy`, unless that optional file update is skipped. `ask = true` controls file-update approval and capture eligibility; it does not exempt saved packages from restoration. Without a terminal, optional file updates are skipped while required package restoration still runs.
+Restoration does not rerun `post_install` for an already managed component. Its normal deployment phase still runs `post_deploy`, unless that optional file update is skipped. `ask = true` controls file-update approval during deploy/sync; it does not exempt saved packages from restoration or affect capture. Without a terminal, optional file updates are skipped while required package restoration still runs.
 
 Remove a component through Waysync to stop managing its packages. Deleting packages with pacman/paru alone leaves the saved selection enabled, so sync restores them. **Deploy Dotfiles**, including `waysync deploy` and `--no-hooks`, never queries or restores packages. Capture, repository refresh, checks, and status also keep their separate scopes.
 
@@ -312,7 +312,7 @@ A profile switch removes components that no longer apply, offers newly available
 
 Packages shared by retained components or required by other installed packages are protected. Removal uses `pacman -R --unneeded`, without recursively removing dependencies; packages still needed by other software are kept. Local builds and package metadata evaluation use disposable copies, leaving the managed checkout intact.
 
-Conflicting local files default to **Keep local**. A pre-existing file you keep is not claimed by Waysync. On removal or when an old override disappears, unchanged tracked files are deleted; locally modified or unverified paths and external Git checkouts are preserved. Empty directories may remain. A saved `.new` file is also retained and never silently overwritten.
+Conflicting local files default to **Keep local**. Interactive conflict resolution also lets you overwrite with the incoming version, save the incoming file as `.new`, or **Keep local and update authoring repo** to copy your local edit straight into the remembered authoring checkout (prompting for its path if not yet set) in one step. A pre-existing file you keep is not claimed by Waysync. On removal or when an old override disappears, unchanged tracked files are deleted; locally modified or unverified paths and external Git checkouts are preserved. Empty directories may remain. A saved `.new` file is also retained and never silently overwritten.
 
 Files and package operations cannot form one atomic transaction. State is atomically replaced after each component and on recoverable errors, and a process lock prevents simultaneous modifying operations. Successful work remains applied if a later step fails. Fix the problem and use `waysync sync` to resume. Run `waysync update` first if you also want a pull, then explicitly deploy or sync. State records per-component progress; an abrupt kill or power loss during a component may require reviewing its files before retrying.
 

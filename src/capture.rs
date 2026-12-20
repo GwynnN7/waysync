@@ -85,7 +85,7 @@ fn plan_capture(
     for component in manifest
         .components
         .iter()
-        .filter(|component| component.ask && component.applies_to(state.profile()))
+        .filter(|component| component.applies_to(state.profile()))
     {
         let Some(deployed) = state.deployed.get(&component.name) else {
             continue;
@@ -222,6 +222,37 @@ fn show_change(change: &Change) {
     }
 }
 
+fn write_verified_source(source: &Path, contents: &[u8]) -> Result<()> {
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".waysync-capture-")
+        .tempfile_in(source.parent().context("Source has no parent")?)?;
+    // Keep repository permissions, rather than importing system-only modes (e.g. sudoers).
+    temporary
+        .as_file()
+        .set_permissions(std::fs::metadata(source)?.permissions())?;
+    temporary.write_all(contents)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(source)
+        .with_context(|| format!("Failed to capture {}", source.display()))?;
+    Ok(())
+}
+
+/// Atomically copy deployed file bytes back into its matching file inside an authoring Git checkout.
+pub(crate) fn write_local_to_checkout(
+    checkout: &Path,
+    relative: &Path,
+    local: &[u8],
+) -> Result<PathBuf> {
+    let root = checkout
+        .canonicalize()
+        .with_context(|| format!("Cannot open authoring checkout: {}", checkout.display()))?;
+    crate::repo::ensure_repo_root(&root)?;
+    let source = safe_source(&root, relative)?;
+    write_verified_source(&source, local)?;
+    Ok(root)
+}
+
 fn copy_change(root: &Path, change: &Change) -> Result<()> {
     let source = safe_source(root, &change.relative)?;
     if std::fs::read(&source)? != change.checkout
@@ -232,19 +263,7 @@ fn copy_change(root: &Path, change: &Change) -> Result<()> {
             change.relative.display()
         );
     }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".waysync-capture-")
-        .tempfile_in(source.parent().context("Source has no parent")?)?;
-    // Keep repository permissions, rather than importing system-only modes (e.g. sudoers).
-    temporary
-        .as_file()
-        .set_permissions(std::fs::metadata(&source)?.permissions())?;
-    temporary.write_all(&change.local)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(&source)
-        .with_context(|| format!("Failed to capture {}", source.display()))?;
-    Ok(())
+    write_verified_source(&source, &change.local)
 }
 
 /// Capture is separate from deployment: it never changes the deployment baseline,
@@ -262,7 +281,7 @@ pub fn run(
         && manifest
             .components
             .iter()
-            .filter(|c| c.ask && c.applies_to(state.profile()))
+            .filter(|c| c.applies_to(state.profile()))
             .any(|c| {
                 state.deployed.get(&c.name).is_some_and(|d| !d.is_empty())
                     && c.files.iter().any(|f| f.sudo && f.applies_to(state.profile()))
@@ -369,14 +388,14 @@ mod tests {
             src = "editor"
             dest = "{}"
             [[components]]
-            name = "ignored"
+            name = "regular"
             ask = false
             [[components.files]]
-            src = "ignored"
+            src = "regular"
             dest = "{}"
         "#,
             root.path().join("deployed/editor").display(),
-            root.path().join("deployed/ignored").display()
+            root.path().join("deployed/regular").display()
         );
         for (relative, contents) in [
             ("manifest.toml", text.as_str()),
@@ -385,7 +404,7 @@ mod tests {
             ("devices/laptop/dotfiles/editor/config", "device"),
             ("devices/laptop/overrides/shell/editor/config", "combined"),
             ("dotfiles/editor/shared", "shared"),
-            ("dotfiles/ignored", "ignored"),
+            ("dotfiles/regular", "regular"),
         ] {
             write(config.repo_dir.join(relative), contents);
             write(working.join(relative), contents);
@@ -412,14 +431,14 @@ mod tests {
     }
 
     #[test]
-    fn captures_only_ask_components_to_the_original_layers_without_changing_baselines() {
+    fn captures_deployed_components_to_original_layers_regardless_of_ask() {
         let (root, config, working, manifest, mut state) = scenario();
         write(
             root.path().join("deployed/editor/config"),
             "my laptop shell edit",
         );
         write(root.path().join("deployed/editor/shared"), "my shared edit");
-        write(root.path().join("deployed/ignored"), "do not capture");
+        write(root.path().join("deployed/regular"), "my regular edit");
         let hashes = state.hashes.clone();
         let state_before = std::fs::read(&config.state_file).unwrap();
         run(
@@ -465,8 +484,8 @@ mod tests {
             "base"
         );
         assert_eq!(
-            std::fs::read_to_string(working.join("dotfiles/ignored")).unwrap(),
-            "ignored"
+            std::fs::read_to_string(working.join("dotfiles/regular")).unwrap(),
+            "my regular edit"
         );
         assert_eq!(
             std::fs::read_to_string(
