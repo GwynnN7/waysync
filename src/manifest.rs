@@ -62,13 +62,23 @@ pub struct EnvironmentConfig {
     pub available: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComponentType {
+    #[default]
+    Install,
+    Remove,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Component {
     pub name: String,
     #[serde(default)]
     pub category: Option<String>,
+    #[serde(default, rename = "type")]
+    pub component_type: ComponentType,
     #[serde(default)]
-    pub default: bool,
+    pub default: Option<bool>,
     #[serde(default)]
     pub ask: bool,
     #[serde(
@@ -171,6 +181,20 @@ impl FileEntry {
 }
 
 impl Component {
+    pub fn is_install(&self) -> bool {
+        self.component_type == ComponentType::Install
+    }
+
+    pub fn is_remove(&self) -> bool {
+        self.component_type == ComponentType::Remove
+    }
+
+    /// Default selection when no saved choice exists in state.
+    /// `type = "install"` defaults to `false`; `type = "remove"` defaults to `true`.
+    pub fn effective_default(&self) -> bool {
+        self.default.unwrap_or(self.is_remove())
+    }
+
     pub fn applies_to(&self, profile: Profile<'_>) -> bool {
         applies_to_environments(&self.environments, profile.environment)
             && (self.devices.is_empty()
@@ -253,7 +277,14 @@ impl Manifest {
     pub fn components_for_profile(&self, profile: Profile<'_>) -> Vec<&Component> {
         self.components
             .iter()
-            .filter(|component| component.applies_to(profile))
+            .filter(|component| component.is_install() && component.applies_to(profile))
+            .collect()
+    }
+
+    pub fn remove_components_for_profile(&self, profile: Profile<'_>) -> Vec<&Component> {
+        self.components
+            .iter()
+            .filter(|component| component.is_remove() && component.applies_to(profile))
             .collect()
     }
 
@@ -271,6 +302,18 @@ impl Manifest {
         for component in &self.components {
             if component.name.trim().is_empty() || !names.insert(&component.name) {
                 bail!("Empty or duplicate component name: {}", component.name);
+            }
+            if component.is_remove()
+                && (!component.files.is_empty()
+                    || !component.post_install.is_empty()
+                    || !component.post_deploy.is_empty()
+                    || !component.post_reinstall.is_empty()
+                    || component.ask)
+            {
+                bail!(
+                    "Component '{}': type = 'remove' components may only declare packages (not files, hooks, or ask)",
+                    component.name
+                );
             }
             let scopes = std::iter::once(&component.environments)
                 .chain(component.files.iter().map(|file| &file.environments))
@@ -443,6 +486,64 @@ mod tests {
 
         assert!(!manifest.components[0].ask);
         assert!(manifest.components[1].ask);
+    }
+
+    #[test]
+    fn component_type_defaults_to_install_and_remove_defaults_enabled() {
+        let manifest: Manifest = toml::from_str(
+            r#"
+            [[components]]
+            name = "normal"
+            packages = ["pkg-a"]
+
+            [[components]]
+            name = "bloat"
+            type = "remove"
+            packages = ["bloat-a"]
+
+            [[components]]
+            name = "opt-bloat"
+            type = "remove"
+            default = false
+            packages = ["bloat-b"]
+            "#,
+        )
+        .unwrap();
+        manifest.validate().unwrap();
+
+        assert!(manifest.components[0].is_install());
+        assert!(!manifest.components[0].effective_default());
+        assert!(manifest.components[1].is_remove());
+        assert!(manifest.components[1].effective_default());
+        assert!(manifest.components[2].is_remove());
+        assert!(!manifest.components[2].effective_default());
+
+        let install_names: Vec<_> = manifest
+            .components_for_profile(Profile::default())
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let remove_names: Vec<_> = manifest
+            .remove_components_for_profile(Profile::default())
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(install_names, vec!["normal"]);
+        assert_eq!(remove_names, vec!["bloat", "opt-bloat"]);
+    }
+
+    #[test]
+    fn remove_components_reject_files_hooks_and_ask() {
+        for text in [
+            "[[components]]\nname='b'\ntype='remove'\n[[components.files]]\nsrc='a'\ndest='/tmp/waysync-a'",
+            "[[components]]\nname='b'\ntype='remove'\npost_deploy=['true']",
+            "[[components]]\nname='b'\ntype='remove'\npost_install=['true']",
+            "[[components]]\nname='b'\ntype='remove'\npost_reinstall=['true']",
+            "[[components]]\nname='b'\ntype='remove'\nask=true",
+        ] {
+            let manifest: Manifest = toml::from_str(text).unwrap();
+            assert!(manifest.validate().is_err(), "Should reject: {text}");
+        }
     }
 }
 

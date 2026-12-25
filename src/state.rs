@@ -108,6 +108,13 @@ impl State {
     pub fn is_enabled(&self, name: &str) -> bool {
         self.components.get(name).copied().unwrap_or(false)
     }
+
+    pub fn is_remove_enabled(&self, component: &crate::manifest::Component) -> bool {
+        self.components
+            .get(&component.name)
+            .copied()
+            .unwrap_or_else(|| component.effective_default())
+    }
 }
 
 #[cfg(test)]

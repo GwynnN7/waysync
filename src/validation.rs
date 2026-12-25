@@ -55,6 +55,7 @@ pub fn unknown_fields(content: &str) -> Result<Vec<String>> {
                 &[
                     "name",
                     "category",
+                    "type",
                     "default",
                     "ask",
                     "environments",
@@ -183,6 +184,17 @@ pub fn check(config: &AppConfig, checkout: Option<&Path>, all: bool) -> Result<(
                 failures += 1;
             }
         }
+        for component in manifest.remove_components_for_profile(profile) {
+            for spec in &component.packages {
+                if let Some(name) = spec.strip_prefix("local:") {
+                    let recipe = config.repo_dir.join("packages").join(name).join("PKGBUILD");
+                    if !recipe.is_file() {
+                        println!("  Error: Missing local PKGBUILD: {}", recipe.display());
+                        failures += 1;
+                    }
+                }
+            }
+        }
     }
     println!(
         "{} components; {} ignored field(s); {} validation error(s).",
@@ -224,6 +236,20 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn component_type_field_produces_no_unknown_field_warnings() {
+        let warnings = unknown_fields(
+            r#"
+            [[components]]
+            name = "bloat"
+            type = "remove"
+            packages = ["unwanted"]
+        "#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "Unexpected warnings: {warnings:?}");
     }
 
     #[test]

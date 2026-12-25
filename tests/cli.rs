@@ -1504,3 +1504,203 @@ fn bare_waysync_runs_global_update_including_flatpak_and_gui_subcommand_opens_ui
         "after-flatpak-error"
     );
 }
+
+#[test]
+fn remove_type_components_cleanup_on_sync_respect_state_and_stay_out_of_install_flows() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("data/waysync/repo");
+    let tools = root.path().join("tools");
+    let calls = root.path().join("calls");
+    fs::create_dir_all(&tools).unwrap();
+    fs::create_dir_all(repo.join("dotfiles")).unwrap();
+    fs::create_dir_all(root.path().join("state/waysync")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", tools.join("sh")).unwrap();
+
+    fs::write(repo.join("dotfiles/cfg"), "v1").unwrap();
+    fs::write(
+        repo.join("manifest.toml"),
+        r#"
+[[components]]
+name = "app"
+packages = ["claimed-pkg"]
+[[components.files]]
+src = "cfg"
+dest = "$XDG_CONFIG_HOME/app.conf"
+
+[[components]]
+name = "bloat"
+category = "system"
+type = "remove"
+packages = ["bloat-pkg", "claimed-pkg", "required-pkg", "absent-pkg"]
+
+[[components]]
+name = "opt-bloat"
+type = "remove"
+default = false
+packages = ["opt-bloat-pkg"]
+
+[[components]]
+name = "laptop-bloat"
+type = "remove"
+devices = ["laptop"]
+packages = ["laptop-only-bloat"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("state/waysync/state.toml"),
+        "installed=['app']\n[components]\napp=true\n",
+    )
+    .unwrap();
+
+    let scripts = [
+        ("sudo", format!("#!/bin/sh\nprintf 'sudo %s\\n' \"$*\" >> '{}'\nexit 0\n", calls.display())),
+        ("paru", format!("#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nprintf 'paru %s\\n' \"$*\" >> '{}'\nexit 0\n", calls.display())),
+        (
+            "pacman",
+            format!(
+                r#"#!/bin/sh
+printf 'pacman %s\n' "$*" >> '{}'
+if [ "$1" = -Qq ]; then
+    printf 'claimed-pkg\nbloat-pkg\nrequired-pkg\nopt-bloat-pkg\nlaptop-only-bloat\n'
+    exit 0
+fi
+if [ "$1" = -R ]; then
+    while [ "$1" != -- ]; do shift; done
+    shift
+    for name in "$@"; do
+        if [ "$name" != required-pkg ]; then printf '%s\n' "$name"; fi
+    done
+    exit 0
+fi
+exit 0
+"#,
+                calls.display()
+            ),
+        ),
+    ];
+    for (name, script) in scripts {
+        let path = tools.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waysync"))
+            .args(args)
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("PATH", &tools)
+            .output()
+            .unwrap()
+    };
+
+    // status does not list type = "remove" components.
+    let status = invoke(&["status"]);
+    assert!(status.status.success());
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("app"));
+    assert!(!status_out.contains("bloat"));
+
+    // install / uninstall / deploy / reinstall reject type = "remove" components.
+    for args in [
+        vec!["install", "bloat"],
+        vec!["uninstall", "bloat"],
+        vec!["deploy", "bloat"],
+        vec!["reinstall", "bloat"],
+    ] {
+        let out = invoke(&args);
+        assert!(!out.status.success(), "Should reject {:?}", args);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("type = 'remove'"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // deploy never touches remove-list packages.
+    fs::write(&calls, "").unwrap();
+    let deploy = invoke(&["deploy", "--no-hooks"]);
+    assert!(deploy.status.success());
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "");
+
+    // bare `waysync` removes installed bloat-pkg, protects claimed-pkg and required-pkg,
+    // skips default=false opt-bloat and inactive device laptop-bloat.
+    fs::write(&calls, "").unwrap();
+    let sync = invoke(&[]);
+    assert!(
+        sync.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let log = fs::read_to_string(&calls).unwrap();
+    let removal_lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("sudo pacman -R"))
+        .collect();
+    assert_eq!(removal_lines.len(), 1, "Expected one removal call:\n{log}");
+    assert!(removal_lines[0].ends_with("-- bloat-pkg"), "{log}");
+    let stdout = String::from_utf8_lossy(&sync.stdout);
+    assert!(stdout.contains("Keeping claimed-pkg: claimed by a retained component."));
+    assert!(stdout.contains("Keeping required-pkg: required by another installed package."));
+
+    // Disabling `bloat` in state.toml prevents sync from removing bloat-pkg.
+    fs::write(
+        root.path().join("state/waysync/state.toml"),
+        "installed=['app']\n[components]\napp=true\nbloat=false\n",
+    )
+    .unwrap();
+    fs::write(&calls, "").unwrap();
+    let sync_disabled = invoke(&["sync"]);
+    assert!(sync_disabled.status.success());
+    assert!(
+        !fs::read_to_string(&calls).unwrap().contains("sudo pacman -R"),
+        "Disabled remove component must not run on sync"
+    );
+
+    // Switching device to laptop triggers laptop-bloat cleanup.
+    fs::write(&calls, "").unwrap();
+    let switch = invoke(&["device", "laptop"]);
+    assert!(
+        switch.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&switch.stdout),
+        String::from_utf8_lossy(&switch.stderr)
+    );
+    let log = fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.contains("sudo pacman -R --unneeded --noconfirm -- laptop-only-bloat"),
+        "{log}"
+    );
+}
+
+#[test]
+fn deploy_detects_locally_modified_files_just_like_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("data/waysync/repo");
+    fs::create_dir_all(repo.join("dotfiles")).unwrap();
+    fs::write(repo.join("dotfiles/cfg"), "v1").unwrap();
+    fs::write(
+        repo.join("manifest.toml"),
+        "[[components]]\nname='app'\n[[components.files]]\nsrc='cfg'\ndest='$XDG_CONFIG_HOME/app.conf'\n",
+    )
+    .unwrap();
+    assert!(run(root.path(), &["install", "app"]).status.success());
+
+    // Edit deployed file locally while repo stays at v1.
+    let deployed = root.path().join("config/app.conf");
+    fs::write(&deployed, "local edit").unwrap();
+
+    // Non-interactive deploy must detect the conflict and refuse to overwrite silently.
+    let out = run(root.path(), &["deploy", "--no-hooks"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be resolved without an interactive terminal"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&deployed).unwrap(), "local edit");
+}

@@ -40,7 +40,7 @@ Only use dotfiles repositories you trust: installing packages evaluates their bu
 
 | Command | Behavior |
 | --- | --- |
-| `waysync` | Global update (`paru` repo + AUR, `flatpak` if installed), check local PKGBUILDs, reconcile components, and deploy dotfiles. |
+| `waysync` | Global update (`paru` repo + AUR, `flatpak` if installed), check local PKGBUILDs, reconcile components, deploy dotfiles, and clean up enabled `type = "remove"` package lists. |
 | `waysync gui` | Open the interactive menu using the local checkout (alias: `waysync tui`). |
 | `waysync init <url>` | Initialize a managed dotfiles checkout. Local Git paths also work. |
 | `waysync env` | Choose an environment, including `none`. |
@@ -54,7 +54,7 @@ Only use dotfiles repositories you trust: installing packages evaluates their bu
 | `waysync sync` | Explicit alias for bare `waysync`: global upgrade, local PKGBUILD checks, reconciliation, and dotfile deployment. No Git pull. |
 | `waysync install fish` | Install packages and files, run setup hooks, and enable the component. |
 | `waysync uninstall fish` | Remove unshared packages and unchanged managed files, then disable the component. |
-| `waysync cleanup` | Review top-level explicitly installed packages not managed by Waysync, remove selected ones, and clean up orphans (`--orphans-only` skips the picker). |
+| `waysync cleanup` | Review `type = "remove"` package lists and unmanaged top-level explicit packages, remove selected ones, and clean up orphans (`--orphans-only` skips the picker). |
 | `waysync capture --repo ~/Projects/dotfiles --dry-run` | Preview deployed edits to capture into your authoring checkout. |
 | `waysync capture --repo ~/Projects/dotfiles` | Review and copy edits; remember the checkout for later captures. |
 | `waysync capture --yes` | Copy nonconflicting edits into the remembered checkout without prompts. |
@@ -104,10 +104,10 @@ Status and Quit are on the home menu. A short hint beneath the list describes th
 | --- | --- | --- | --- | --- |
 | Deploy dotfiles | None | Enabled, installed components | `post_deploy` only | Unchanged; file hashes/ownership updated |
 | Deploy with `--no-hooks` | None | Enabled, installed components | None | Unchanged; file hashes/ownership updated |
-| Manage → Apply Selection / `sync` | Upgrade system/AUR and enabled local recipes; install new components, restore missing packages, remove deselected ones | Selected components | `post_install` for new installs, then `post_deploy` | Updated to reflect applied selection |
+| Manage → Apply Selection / `sync` | Upgrade system/AUR and enabled local recipes; install new components, restore missing packages, remove deselected ones, and clean up enabled `type = "remove"` lists | Selected components | `post_install` for new installs, then `post_deploy` | Updated to reflect applied selection |
 | Install components | Install missing packages | Selected components | New-install setup, then deployment hooks | Enable and record installation |
 | Uninstall components | Remove packages unclaimed by retained components | Remove unchanged tracked files | None | Disable and clear installation tracking |
-| Cleanup | Remove selected unmanaged explicit packages (`-R --unneeded`) and orphans (`-Rns`) | None | None | Unchanged |
+| Cleanup | Remove packages from checked `type = "remove"` lists, selected unmanaged explicit packages (`-R --unneeded`), and orphans (`-Rns`) | None | None | Persists enabled/disabled choices for `type = "remove"` lists |
 | Reinstall | Force reinstall/rebuild | None | `post_reinstall`; shell fallback described below | Unchanged |
 | Update repository | None | None | None | Unchanged; only the Git checkout changes |
 | Commit & push authoring repo | None | None | None | Remembers checkout; commits & pushes authoring repo and can refresh the managed checkout |
@@ -245,7 +245,8 @@ available = ["caelestia", "noctalia"]
 [[components]]
 name = "hyprland"                 # Unique identifier; keep stable for state tracking
 category = "wm"                   # Default: general
-default = true                   # Default: false; used only before a choice is saved
+type = "install"                  # Default: "install"; use "remove" for package removal lists
+default = true                    # Default: false for install, true for remove
 ask = false                       # Ask before updating an installed component
 packages = ["hyprland", "aur:some-package", "local:my-package"]
 
@@ -273,7 +274,15 @@ src = "power/settings.conf"
 dest = "$XDG_CONFIG_HOME/power/settings.conf"
 devices = ["laptop"]
 environments = ["caelestia", "noctalia"]
+
+[[components]]
+name = "bloat"
+category = "system"
+type = "remove"                   # Appears only in Cleanup (checked by default) & runs on sync
+packages = ["unwanted-pkg-a", "unwanted-pkg-b"]
 ```
+
+`type = "remove"` components declare packages Waysync should always check for removal (for example, preinstalled bloat or packages repeatedly pulled in by other tools). They support `category`, `environments`, `devices`, and `default` (defaulting to `true`), and may only declare `packages` (not `files`, hooks, or `ask`). They never appear in Manage, Install, Uninstall, or Reinstall — they appear only in **Cleanup**, where they are checked by default and can be toggled on/off per machine (remembered in `state.toml`). Enabled `type = "remove"` lists are automatically cleaned up during `waysync` / `waysync sync`, **Manage → Apply Selection**, and profile switches using dependency-safe removal (`pacman -R --unneeded`), skipping packages claimed by installed components or required by other installed software.
 
 Remove the example package names and supply the referenced source files before using this snippet. `waysync check` will report missing local recipes and source files; it does not check whether remote packages/repositories exist.
 

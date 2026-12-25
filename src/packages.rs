@@ -717,6 +717,16 @@ fn resolve_installed_removal_targets(
     names
 }
 
+/// Return the subset of `package_names` (including stable/`-git` counterparts)
+/// that are currently installed according to pacman.
+pub fn installed_removal_candidates(package_names: &[String]) -> Result<Vec<String>> {
+    if package_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let installed = installed_package_names()?;
+    Ok(resolve_installed_removal_targets(package_names, &installed))
+}
+
 /// Remove only candidates that no installed package still needs. Never cascade,
 /// disable dependency checks, or recursively remove dependencies/orphans.
 pub fn uninstall_package_names(package_names: &[String]) -> Result<()> {
@@ -1035,6 +1045,15 @@ pub fn update_local_package(spec: &str, repo: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveComponentStatus {
+    pub name: String,
+    pub category: Option<String>,
+    pub enabled: bool,
+    pub declared_packages: Vec<String>,
+    pub installed_packages: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnmanagedPackage {
     pub name: String,
     pub version: String,
@@ -1215,15 +1234,13 @@ fn parse_pacman_qi_blocks(stdout: &str, foreign: &HashSet<String>) -> Vec<Unmana
     packages
 }
 
-/// Return top-level explicitly installed packages (`pacman -Qettq`) that are not
-/// declared by any currently installed Waysync component, sorted newest first.
-pub fn unmanaged_explicit_packages(
+fn claimed_installed_packages(
     manifest: &Manifest,
     state: &State,
     repo_path: &Path,
-) -> Result<Vec<UnmanagedPackage>> {
+) -> HashSet<String> {
     let mut managed = HashSet::new();
-    for component in &manifest.components {
+    for component in manifest.components.iter().filter(|c| c.is_install()) {
         if !state.is_installed(&component.name) {
             continue;
         }
@@ -1239,6 +1256,61 @@ pub fn unmanaged_explicit_packages(
             }
         }
     }
+    managed
+}
+
+fn build_remove_component_statuses(
+    manifest: &Manifest,
+    state: &State,
+    repo_path: &Path,
+    installed: &HashSet<String>,
+) -> Result<Vec<RemoveComponentStatus>> {
+    let remove_components = manifest.remove_components_for_profile(state.profile());
+    if remove_components.is_empty() {
+        return Ok(Vec::new());
+    }
+    let claimed = claimed_installed_packages(manifest, state, repo_path);
+    let mut statuses = Vec::with_capacity(remove_components.len());
+    for component in remove_components {
+        let declared_packages = package_names_for_specs(&component.packages, repo_path)?;
+        let installed_packages = resolve_installed_removal_targets(&declared_packages, installed)
+            .into_iter()
+            .filter(|name| !claimed.contains(name))
+            .collect();
+        statuses.push(RemoveComponentStatus {
+            name: component.name.clone(),
+            category: component.category.clone(),
+            enabled: state.is_remove_enabled(component),
+            declared_packages,
+            installed_packages,
+        });
+    }
+    Ok(statuses)
+}
+
+/// Inspect active `type = "remove"` components for the current profile and report
+/// which of their declared packages are currently installed (and unclaimed by an
+/// installed `type = "install"` component).
+pub fn remove_component_statuses(
+    manifest: &Manifest,
+    state: &State,
+    repo_path: &Path,
+) -> Result<Vec<RemoveComponentStatus>> {
+    if manifest.remove_components_for_profile(state.profile()).is_empty() {
+        return Ok(Vec::new());
+    }
+    let installed = installed_package_names()?;
+    build_remove_component_statuses(manifest, state, repo_path, &installed)
+}
+
+/// Return top-level explicitly installed packages (`pacman -Qettq`) that are not
+/// declared by any currently installed Waysync component, sorted newest first.
+pub fn unmanaged_explicit_packages(
+    manifest: &Manifest,
+    state: &State,
+    repo_path: &Path,
+) -> Result<Vec<UnmanagedPackage>> {
+    let managed = claimed_installed_packages(manifest, state, repo_path);
 
     let explicit_leaves = query_pacman_list(&["-Qettq"], true)?;
     let candidates: Vec<String> = explicit_leaves
@@ -1361,5 +1433,52 @@ Install Date    : Thu Dec 10 08:00:00 2026
         assert!(!pkgs[1].foreign);
         assert!(pkgs[1].system_core);
         assert!(pkgs[0].install_sort_key > pkgs[1].install_sort_key);
+    }
+
+    #[test]
+    fn remove_component_statuses_default_enabled_and_exclude_claimed_packages() {
+        let (_root, config) = crate::test_support::fixture();
+        let manifest: Manifest = toml::from_str(
+            r#"
+            [[components]]
+            name = "keep"
+            packages = ["shared-pkg"]
+
+            [[components]]
+            name = "bloat"
+            category = "system"
+            type = "remove"
+            packages = ["bloat-a", "bloat-b", "shared-pkg", "not-installed"]
+
+            [[components]]
+            name = "disabled-bloat"
+            type = "remove"
+            packages = ["extra-bloat"]
+            "#,
+        )
+        .unwrap();
+        let mut state = State::default();
+        state.components.insert("keep".into(), true);
+        state.mark_installed("keep", true);
+        state.components.insert("disabled-bloat".into(), false);
+
+        let installed: HashSet<String> = ["bloat-a", "bloat-b-git", "shared-pkg", "extra-bloat"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let statuses =
+            build_remove_component_statuses(&manifest, &state, &config.repo_dir, &installed)
+                .unwrap();
+
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].name, "bloat");
+        assert_eq!(statuses[0].category.as_deref(), Some("system"));
+        assert!(statuses[0].enabled);
+        assert_eq!(statuses[0].installed_packages, vec!["bloat-a", "bloat-b-git"]);
+
+        assert_eq!(statuses[1].name, "disabled-bloat");
+        assert!(!statuses[1].enabled);
+        assert_eq!(statuses[1].installed_packages, vec!["extra-bloat"]);
     }
 }

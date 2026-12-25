@@ -103,6 +103,7 @@ fn orphaned_component_names(manifest: &Manifest, state: &State) -> Vec<String> {
     let known: HashSet<&str> = manifest
         .components
         .iter()
+        .filter(|c| c.is_install())
         .map(|c| c.name.as_str())
         .collect();
     let mut orphans: Vec<String> = state
@@ -164,7 +165,7 @@ fn retained_packages(
     for component in manifest
         .components
         .iter()
-        .filter(|c| names.contains(c.name.as_str()))
+        .filter(|c| c.is_install() && names.contains(c.name.as_str()))
     {
         for name in packages::package_names_for_specs(&component.packages, &config.repo_dir)? {
             if !name.contains(['<', '>', '=']) {
@@ -178,6 +179,64 @@ fn retained_packages(
         }
     }
     Ok(retained)
+}
+
+fn remove_component_targets(
+    config: &AppConfig,
+    manifest: &Manifest,
+    state: &State,
+    profile: Profile<'_>,
+    retained_install_names: &HashSet<&str>,
+) -> Result<Vec<String>> {
+    let active_remove: Vec<_> = manifest
+        .remove_components_for_profile(profile)
+        .into_iter()
+        .filter(|c| state.is_remove_enabled(c) && !c.packages.is_empty())
+        .collect();
+    if active_remove.is_empty() {
+        return Ok(Vec::new());
+    }
+    let retained = retained_packages(manifest, config, retained_install_names)?;
+    let mut candidates = HashSet::new();
+    for component in active_remove {
+        for name in packages::package_names_for_specs(&component.packages, &config.repo_dir)? {
+            if !retained.contains(&name) {
+                candidates.insert(name);
+            } else {
+                println!("  Keeping {name}: claimed by a retained component.");
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidate_list: Vec<_> = candidates.into_iter().collect();
+    packages::installed_removal_candidates(&candidate_list)
+}
+
+fn cleanup_remove_components(
+    config: &AppConfig,
+    manifest: &Manifest,
+    state: &State,
+) -> Result<()> {
+    let retained_names: HashSet<&str> = manifest
+        .components
+        .iter()
+        .filter(|c| c.is_install() && state.is_installed(&c.name))
+        .map(|c| c.name.as_str())
+        .collect();
+    let targets = remove_component_targets(
+        config,
+        manifest,
+        state,
+        state.profile(),
+        &retained_names,
+    )?;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    println!("\n  {} Cleanup remove-list packages", style("[-]").red());
+    packages::uninstall_package_names(&targets)
 }
 
 /// Batch package removal so dependencies between modules removed together do not
@@ -395,11 +454,19 @@ fn apply_changes_with_skipped_specs(
         if enabled_names.contains(name) {
             bail!("Component '{name}' cannot be installed and uninstalled together");
         }
-        if manifest.find_component(name).is_none() {
-            if state.is_installed(name) {
-                orphan_removals.push(name.clone());
-            } else {
-                bail!("Unknown component: {name}");
+        match manifest.find_component(name) {
+            Some(component) if component.is_remove() => {
+                bail!(
+                    "Component '{name}' has type = 'remove' and is managed via cleanup/sync, not install/uninstall"
+                );
+            }
+            Some(_) => {}
+            None => {
+                if state.is_installed(name) {
+                    orphan_removals.push(name.clone());
+                } else {
+                    bail!("Unknown component: {name}");
+                }
             }
         }
     }
@@ -408,6 +475,11 @@ fn apply_changes_with_skipped_specs(
         let component = manifest
             .find_component(name)
             .with_context(|| format!("Unknown component: {name}"))?;
+        if component.is_remove() {
+            bail!(
+                "Component '{name}' has type = 'remove' and is managed via cleanup/sync, not install/uninstall"
+            );
+        }
         if !component.applies_to(state.profile()) {
             bail!("Component '{name}' does not apply to the active profile");
         }
@@ -428,7 +500,7 @@ fn apply_changes_with_skipped_specs(
     let mut final_names: HashSet<_> = manifest
         .components
         .iter()
-        .filter(|c| state.is_installed(&c.name))
+        .filter(|c| c.is_install() && state.is_installed(&c.name))
         .map(|c| c.name.as_str())
         .collect();
     for name in &disabled_names {
@@ -561,6 +633,9 @@ fn installed_targets<'a>(
         let component = manifest
             .find_component(name)
             .with_context(|| format!("Unknown component: {name}"))?;
+        if component.is_remove() {
+            bail!("Component '{name}' has type = 'remove' and cannot be deployed or reinstalled");
+        }
         if !component.applies_to(state.profile())
             || !state.is_installed(name)
             || !state.is_enabled(name)
@@ -725,6 +800,11 @@ pub fn full_sync(
         let component = manifest
             .find_component(name)
             .with_context(|| format!("Unknown component: {name}"))?;
+        if component.is_remove() {
+            bail!(
+                "Component '{name}' has type = 'remove' and is managed via cleanup/sync, not install/uninstall"
+            );
+        }
         if !component.applies_to(state.profile()) {
             bail!("Component '{name}' is inactive");
         }
@@ -786,7 +866,8 @@ pub fn full_sync(
                 .components
                 .iter()
                 .filter(|c| {
-                    state.is_installed(&c.name)
+                    c.is_install()
+                        && state.is_installed(&c.name)
                         && !active.contains(c.name.as_str())
                         && !selection.disabled.contains(&c.name)
                 })
@@ -808,6 +889,9 @@ pub fn full_sync(
     };
     if let Err(error) = result {
         errors.push(format!("Components: {error:#}"));
+    }
+    if let Err(error) = cleanup_remove_components(config, manifest, state) {
+        errors.push(format!("Cleanup: {error:#}"));
     }
     finish_with_issues(&errors)
 }
@@ -835,7 +919,9 @@ fn sync_enabled_with_skipped_specs(
     let inactive: Vec<_> = manifest
         .components
         .iter()
-        .filter(|c| state.is_installed(&c.name) && !active.contains(c.name.as_str()))
+        .filter(|c| {
+            c.is_install() && state.is_installed(&c.name) && !active.contains(c.name.as_str())
+        })
         .collect();
     let retained = if inactive.is_empty() {
         HashSet::new()
@@ -856,7 +942,7 @@ fn sync_enabled_with_skipped_specs(
         enabled: manifest
             .components
             .iter()
-            .filter(|c| active.contains(c.name.as_str()))
+            .filter(|c| c.is_install() && active.contains(c.name.as_str()))
             .map(|c| c.name.clone())
             .collect(),
         disabled: Vec::new(),
@@ -939,7 +1025,7 @@ pub fn change_profile(
                 .components
                 .get(&component.name)
                 .copied()
-                .unwrap_or(component.default);
+                .unwrap_or_else(|| component.effective_default());
             if is_on {
                 enabled.push(component.name.clone());
             } else {
@@ -987,7 +1073,11 @@ pub fn change_profile_with_selection(
     let installing = manifest
         .components
         .iter()
-        .filter(|c| final_names.contains(c.name.as_str()) && !state.is_installed(&c.name))
+        .filter(|c| {
+            c.is_install()
+                && final_names.contains(c.name.as_str())
+                && !state.is_installed(&c.name)
+        })
         .map(|c| c.name.as_str())
         .collect();
     deploy::preflight(manifest, config, new, &installing)?;
@@ -996,14 +1086,19 @@ pub fn change_profile_with_selection(
         manifest
             .components
             .iter()
-            .filter(|c| final_names.contains(c.name.as_str())),
+            .filter(|c| c.is_install() && final_names.contains(c.name.as_str())),
         state,
     )?;
     let removals: Vec<_> = manifest
         .components
         .iter()
-        .filter(|c| state.is_installed(&c.name) && !final_names.contains(c.name.as_str()))
+        .filter(|c| {
+            c.is_install()
+                && state.is_installed(&c.name)
+                && !final_names.contains(c.name.as_str())
+        })
         .collect();
+    let remove_targets = remove_component_targets(config, manifest, state, new, &final_names)?;
     let mut updates = Vec::new();
     for component in manifest
         .components_for_profile(new)
@@ -1021,6 +1116,7 @@ pub fn change_profile_with_selection(
     }
     let _sudo = sudo_session(
         !repairs.is_empty()
+            || !remove_targets.is_empty()
             || removals.iter().any(|c| removal_requires_sudo(c, state))
             || updates.iter().any(|(c, newly_active)| {
                 if *newly_active {
@@ -1066,6 +1162,12 @@ pub fn change_profile_with_selection(
         state.save(&config.state_file)?;
         if let Err(error) = result {
             report.errors.push(format!("{}: {error:#}", component.name));
+        }
+    }
+    if !remove_targets.is_empty() {
+        println!("\n  {} Cleanup remove-list packages", style("[-]").red());
+        if let Err(error) = packages::uninstall_package_names(&remove_targets) {
+            report.errors.push(format!("Cleanup: {error:#}"));
         }
     }
     finish_with_issues(&report.errors)?;

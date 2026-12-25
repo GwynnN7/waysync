@@ -85,7 +85,7 @@ fn plan_capture(
     for component in manifest
         .components
         .iter()
-        .filter(|component| component.applies_to(state.profile()))
+        .filter(|component| component.is_install() && component.applies_to(state.profile()))
     {
         let Some(deployed) = state.deployed.get(&component.name) else {
             continue;
@@ -281,7 +281,7 @@ pub fn run(
         && manifest
             .components
             .iter()
-            .filter(|c| c.applies_to(state.profile()))
+            .filter(|c| c.is_install() && c.applies_to(state.profile()))
             .any(|c| {
                 state.deployed.get(&c.name).is_some_and(|d| !d.is_empty())
                     && c.files.iter().any(|f| f.sudo && f.applies_to(state.profile()))

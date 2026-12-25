@@ -248,25 +248,20 @@ fn main() -> Result<()> {
                 return packages::remove_orphan_packages();
             }
             require_terminal()?;
-            let (manifest, state) = load(&config)?;
+            let (manifest, mut state) = load(&config)?;
             println!("Scanning installed packages...");
+            let remove_components =
+                packages::remove_component_statuses(&manifest, &state, &config.repo_dir)?;
             let unmanaged =
                 packages::unmanaged_explicit_packages(&manifest, &state, &config.repo_dir)?;
             let orphans = packages::orphan_package_names()?;
             let term = console::Term::stdout();
-            let choice = {
+            let plan = {
                 let _screen = menu::ScreenGuard::enter(&term)?;
-                menu::show_cleanup_menu(&unmanaged, orphans.len())?
+                menu::show_cleanup_menu(&remove_components, &unmanaged, orphans.len())?
             };
-            if let Some(choice) = choice {
-                match choice {
-                    menu::CleanupChoice::Remove { packages, orphans } => {
-                        packages::cleanup_unmanaged_packages(&packages, orphans)?;
-                    }
-                    menu::CleanupChoice::OrphansOnly => {
-                        packages::remove_orphan_packages()?;
-                    }
-                }
+            if let Some(plan) = plan {
+                apply_cleanup_plan(&config, &mut state, &plan)?;
             }
             Ok(())
         }
@@ -443,7 +438,7 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
                 let installed = manifest
                     .components
                     .iter()
-                    .filter(|c| state.is_installed(&c.name))
+                    .filter(|c| c.is_install() && state.is_installed(&c.name))
                     .collect::<Vec<_>>();
                 menu::show_uninstall_menu(&installed, &state)?
             }
@@ -479,21 +474,22 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
                 menu::render_header(&term, "Cleanup")?;
                 println!("  Scanning installed packages...");
                 let scan = (|| -> Result<_> {
+                    let remove_components =
+                        packages::remove_component_statuses(&manifest, &state, &config.repo_dir)?;
                     let unmanaged =
                         packages::unmanaged_explicit_packages(&manifest, &state, &config.repo_dir)?;
                     let orphans = packages::orphan_package_names()?;
-                    Ok((unmanaged, orphans.len()))
+                    Ok((remove_components, unmanaged, orphans.len()))
                 })();
                 match scan {
-                    Ok((unmanaged, orphan_count)) => {
-                        if let Some(choice) = menu::show_cleanup_menu(&unmanaged, orphan_count)? {
-                            menu::with_visible_output(&term, || match choice {
-                                menu::CleanupChoice::Remove { packages, orphans } => {
-                                    packages::cleanup_unmanaged_packages(&packages, orphans)
-                                }
-                                menu::CleanupChoice::OrphansOnly => {
-                                    packages::remove_orphan_packages()
-                                }
+                    Ok((remove_components, unmanaged, orphan_count)) => {
+                        if let Some(plan) = menu::show_cleanup_menu(
+                            &remove_components,
+                            &unmanaged,
+                            orphan_count,
+                        )? {
+                            menu::with_visible_output(&term, || {
+                                apply_cleanup_plan(config, &mut state, &plan)
                             })?;
                         }
                     }
@@ -618,6 +614,20 @@ fn cmd_interactive(config: &AppConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn apply_cleanup_plan(
+    config: &AppConfig,
+    state: &mut State,
+    plan: &menu::CleanupPlan,
+) -> Result<()> {
+    if !plan.remove_choices.is_empty() {
+        for (name, enabled) in &plan.remove_choices {
+            state.components.insert(name.clone(), *enabled);
+        }
+        state.save(&config.state_file)?;
+    }
+    packages::cleanup_unmanaged_packages(&plan.packages, plan.orphans)
 }
 
 fn ensure_initialized(config: &AppConfig) -> Result<()> {
